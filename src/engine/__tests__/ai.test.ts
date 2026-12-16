@@ -9,15 +9,10 @@ import { createVoidGrid } from "../state";
 
 describe("ai", () => {
   const baseContext: AiDecisionContext = {
-    biddingActive: false,
-    biddingComplete: true,
-    isResolving: false,
-    handComplete: false,
-    awaitContinue: false,
+    phase: "playing",
+    blocked: false,
     isViewingHistory: false,
     turn: "Left",
-    leadPromptActive: false,
-    suitCountPromptActive: false,
     trickLength: 1,
     leader: "Left",
   };
@@ -39,115 +34,36 @@ describe("ai", () => {
     expect(legal.has(decision?.cardId ?? "")).toBe(true);
   });
 
-  it("blocks AI when bidding is active and incomplete", () => {
-    const should = shouldRunAi({
-      context: { ...baseContext, biddingActive: true, biddingComplete: false, trickLength: 0 },
-      settings: { ...baseSettings, playMe: false },
-    });
-    expect(should).toBe(false);
+  it.each(["bidding", "resolving", "count", "paused", "complete"] as const)(
+    "blocks AI and manual play during %s", (phase) => {
+      const context = { ...baseContext, phase };
+      expect(shouldRunAi({ context, settings: baseSettings })).toBe(false);
+      expect(canPlayCard(context)).toBe(false);
+      expect(canAdvanceTrick(context)).toBe(phase === "paused");
+    }
+  );
+
+  it("allows a legal turn and blocks full tricks, history and prompts", () => {
+    expect(shouldRunAi({ context: baseContext, settings: baseSettings })).toBe(true);
+    expect(canPlayCard(baseContext)).toBe(true);
+    for (const change of [{ blocked: true }, { isViewingHistory: true }, { trickLength: 4 }]) {
+      const context = { ...baseContext, ...change };
+      expect(canPlayCard(context)).toBe(false);
+      expect(shouldRunAi({ context, settings: baseSettings })).toBe(false);
+    }
+    expect(canAdvanceTrick({ ...baseContext, phase: "paused", isViewingHistory: true })).toBe(false);
   });
 
-  it("allows AI when bidding is complete and other gates are clear", () => {
-    const should = shouldRunAi({
-      context: { ...baseContext, biddingActive: true, biddingComplete: true, trickLength: 0 },
-      settings: { ...baseSettings, playMe: false },
-    });
-    expect(should).toBe(true);
+  it("respects control of my seat and the opening leader", () => {
+    expect(shouldRunAi({
+      context: { ...baseContext, turn: "Me" }, settings: { enabled: true, playMe: false },
+    })).toBe(false);
+    expect(shouldRunAi({
+      context: { ...baseContext, turn: "Across", trickLength: 0 }, settings: baseSettings,
+    })).toBe(false);
   });
 
-  it("blocks AI when it is my turn and aiPlayMe is off", () => {
-    const should = shouldRunAi({
-      context: { ...baseContext, turn: "Me", leader: "Me" },
-      settings: { ...baseSettings, playMe: false },
-    });
-    expect(should).toBe(false);
-  });
-
-  it("blocks AI when awaiting continue or resolving or history view is active", () => {
-    expect(
-      shouldRunAi({
-        context: { ...baseContext, isResolving: true },
-        settings: baseSettings,
-      })
-    ).toBe(false);
-    expect(
-      shouldRunAi({
-        context: { ...baseContext, awaitContinue: true },
-        settings: baseSettings,
-      })
-    ).toBe(false);
-    expect(
-      shouldRunAi({
-        context: { ...baseContext, isViewingHistory: true },
-        settings: baseSettings,
-      })
-    ).toBe(false);
-  });
-
-  it("blocks AI when prompts are active or when turn/leader mismatch at trick start", () => {
-    expect(
-      shouldRunAi({
-        context: { ...baseContext, leadPromptActive: true },
-        settings: baseSettings,
-      })
-    ).toBe(false);
-    expect(
-      shouldRunAi({
-        context: { ...baseContext, suitCountPromptActive: true },
-        settings: baseSettings,
-      })
-    ).toBe(false);
-    expect(
-      shouldRunAi({
-        context: { ...baseContext, turn: "Across", trickLength: 0, leader: "Left" },
-        settings: baseSettings,
-      })
-    ).toBe(false);
-  });
-
-  it("canPlayCard blocks play during bidding or pauses", () => {
-    expect(
-      canPlayCard({
-        leadPromptActive: false,
-        suitCountPromptActive: false,
-        awaitContinue: true,
-        handComplete: false,
-        isViewingHistory: false,
-        biddingActive: false,
-        biddingComplete: true,
-      })
-    ).toBe(false);
-    expect(
-      canPlayCard({
-        leadPromptActive: false,
-        suitCountPromptActive: false,
-        awaitContinue: false,
-        handComplete: false,
-        isViewingHistory: false,
-        biddingActive: true,
-        biddingComplete: false,
-      })
-    ).toBe(false);
-  });
-
-  it("canAdvanceTrick only allows advance while awaiting continue", () => {
-    expect(
-      canAdvanceTrick({
-        awaitContinue: true,
-        handComplete: false,
-        isViewingHistory: false,
-      })
-    ).toBe(true);
-    expect(
-      canAdvanceTrick({
-        awaitContinue: false,
-        handComplete: false,
-        isViewingHistory: false,
-      })
-    ).toBe(false);
-  });
-
-  it("chooses trump when it needs tricks and is leading", () => {
+  it("leads a short non-trump suit before spending trump", () => {
     const decision = chooseCardToPlayForBid(
       {
         seat: "Left",
@@ -657,4 +573,12 @@ describe("ai", () => {
     ];
     expect(estimateBid(hand, trump)).toBe(3);
   });
+});
+
+it("gives half credit when a singleton leaves half a trump sacrifice", () => {
+  const hand: CardT[] = [
+    { suit: "S", rank: 13, id: "S13" }, { suit: "S", rank: 3, id: "S3" },
+    { suit: "S", rank: 2, id: "S2" }, { suit: "C", rank: 2, id: "C2" },
+  ];
+  expect(estimateBid(hand, { enabled: true, suit: "S", mustBreak: true })).toBe(2);
 });

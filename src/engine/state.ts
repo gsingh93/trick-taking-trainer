@@ -34,30 +34,31 @@ export type HistorySnapshot = ReplayState & {
   trickStartTurn: Seat;
 };
 
-export function initGameState(seed: number): GameState {
+export function initGameState(seed: number, opening: Seat = "Me"): GameState {
   return {
     hands: dealNewHands(createRng(seed)),
     tricksWon: { Left: 0, Across: 0, Right: 0, Me: 0 },
-    leader: "Me",
-    turn: "Me",
+    leader: opening,
+    turn: opening,
     trick: [],
     trickHistory: [],
     trickNo: 1,
     handComplete: false,
     trumpBroken: false,
-    trickStartLeader: "Me",
-    trickStartTurn: "Me",
+    trickStartLeader: opening,
+    trickStartTurn: opening,
   };
 }
 
 export function applyPlay(state: GameState, play: PlayT, trump: TrumpConfig): GameState {
+  if (!isPlayLegal({ state, seat: play.seat, card: play.card, trump })) return state;
   const hands = cloneHands(state.hands);
   const hand = hands[play.seat];
   const idx = hand.findIndex((c) => c.id === play.card.id);
-  if (idx >= 0) hand.splice(idx, 1);
+  const [card] = hand.splice(idx, 1);
 
-  const trick = state.trick.slice();
-  const nextTrick = [...trick, play];
+  const trick = state.trick;
+  const nextTrick = [...trick, { seat: play.seat, card }];
 
   let trickStartLeader = state.trickStartLeader;
   let trickStartTurn = state.trickStartTurn;
@@ -80,8 +81,13 @@ export function applyPlay(state: GameState, play: PlayT, trump: TrumpConfig): Ga
   };
 }
 
+export function isTrickScored(state: GameState): boolean {
+  return state.trick.length === 4 && state.trickHistory.length === state.trickNo &&
+    sameTrick(state.trickHistory[state.trickNo - 1], state.trick);
+}
+
 export function resolveTrick(state: GameState, trump: TrumpConfig): GameState {
-  if (state.trick.length !== 4) return state;
+  if (state.handComplete || state.trick.length !== 4 || isTrickScored(state)) return state;
   const winner = determineTrickWinner(state.trick, trump);
   const tricksWon = { ...state.tricksWon, [winner]: state.tricksWon[winner] + 1 };
   const trickHistory = [...state.trickHistory, state.trick];
@@ -97,14 +103,18 @@ export function resolveTrick(state: GameState, trump: TrumpConfig): GameState {
 }
 
 export function advanceToNextTrick(state: GameState): GameState {
+  if (state.handComplete || state.trickNo >= 13 || !isTrickScored(state)) return state;
   return {
     ...state,
+    trickStartLeader: state.leader,
+    trickStartTurn: state.leader,
     trick: [],
     trickNo: state.trickNo + 1,
   };
 }
 
 export function resetTrick(state: GameState, trump: TrumpConfig): GameState {
+  if (!state.trick.length) return state;
   const hands = cloneHands(state.hands);
   for (const p of state.trick) {
     hands[p.seat].push(p.card);
@@ -112,13 +122,10 @@ export function resetTrick(state: GameState, trump: TrumpConfig): GameState {
 
   let tricksWon = state.tricksWon;
   let trickHistory = state.trickHistory;
-  if (state.trick.length === 4) {
+  if (isTrickScored(state)) {
     const winner = determineTrickWinner(state.trick, trump);
     tricksWon = { ...state.tricksWon, [winner]: Math.max(0, state.tricksWon[winner] - 1) };
-    trickHistory =
-      state.trickHistory.length && sameTrick(state.trickHistory[state.trickHistory.length - 1], state.trick)
-        ? state.trickHistory.slice(0, -1)
-        : state.trickHistory;
+    trickHistory = state.trickHistory.slice(0, -1);
   }
   const trumpBroken = trump.enabled
     ? trickHistory.some((t) => t.some((play) => isTrump(play.card, trump)))
@@ -208,8 +215,9 @@ export function buildHistorySnapshot(
 
   const hands = cloneHands(base.hands);
   const trick: PlayT[] = [];
-  let leader = base.leader;
-  let turn = base.leader;
+  const opening = trickPlays[0]?.seat ?? base.leader;
+  let leader = opening;
+  let turn = opening;
   let trumpBroken = base.trumpBroken;
   let tricksWon = { ...base.tricksWon };
 
@@ -232,9 +240,9 @@ export function buildHistorySnapshot(
     tricksWon = { ...tricksWon, [winner]: tricksWon[winner] + 1 };
     leader = winner;
     turn = winner;
-    awaitContinue = true;
     historySlice = history.slice(0, trickIndex + 1);
     handComplete = trickIndex >= 12;
+    awaitContinue = !handComplete;
   }
 
   return {
@@ -248,8 +256,8 @@ export function buildHistorySnapshot(
     trick,
     awaitContinue,
     historySlice,
-    trickStartLeader: base.leader,
-    trickStartTurn: base.leader,
+    trickStartLeader: opening,
+    trickStartTurn: opening,
   };
 }
 
@@ -299,22 +307,9 @@ export function computeLegalBySeat(state: GameState, trump: TrumpConfig): Record
     Right: new Set(),
     Me: new Set(),
   };
-  for (const seat of Object.keys(state.hands) as Seat[]) {
-    const isLeaderNow = seat === state.leader && state.trick.length === 0;
-    for (const c of state.hands[seat]) {
-      if (
-        isLegalPlay({
-          hand: state.hands[seat],
-          card: c,
-          trick: state.trick,
-          isLeader: isLeaderNow,
-          trump,
-          trumpBroken: state.trumpBroken,
-        })
-      ) {
-        out[seat].add(c.id);
-      }
-    }
+  const seat = state.turn;
+  for (const card of state.hands[seat]) {
+    if (isPlayLegal({ state, seat, card, trump })) out[seat].add(card.id);
   }
   return out;
 }
@@ -352,6 +347,9 @@ export function isPlayLegal(args: {
   trump: TrumpConfig;
 }): boolean {
   const { state, seat, card, trump } = args;
+  if (state.handComplete || seat !== state.turn || state.trick.length >= 4) return false;
+  if (!state.trick.length && seat !== state.leader) return false;
+  if (state.trick.some((play) => play.seat === seat)) return false;
   const isLeaderNow = seat === state.leader && state.trick.length === 0;
   return isLegalPlay({
     hand: state.hands[seat],

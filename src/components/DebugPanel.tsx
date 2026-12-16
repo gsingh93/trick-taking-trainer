@@ -6,7 +6,9 @@ import { sortHand } from "@/engine/rules";
 import { SEATS, SUITS, type CardT, type Hands, type Rank, type Seat, type Suit, type TrumpConfig } from "@/engine/types";
 import type { BidState } from "@/engine/phase/bidding";
 import type { BidBreakdown } from "@/engine/ai/bidHeuristic";
-import { parseSnapshotText, type SnapshotData } from "@/debug/snapshot";
+import { copyText } from "@/state/shareHelpers";
+import type { Deal } from "@/engine/session";
+import { parseSnapshotText, snapshotDeal } from "@/debug/snapshot";
 
 type DebugPanelProps = {
   debugAutoPlay: boolean;
@@ -18,7 +20,7 @@ type DebugPanelProps = {
   onClearPrompts: () => void;
   buildSnapshotText: () => string;
   snapshotFileName: string;
-  onApplySnapshot: (snapshot: SnapshotData) => void;
+  onApplySnapshot: (snapshot: Deal) => void;
   seatLabels: Record<Seat, string>;
   mustBreak: boolean;
   bidBreakdowns: Record<Seat, BidBreakdown>;
@@ -70,21 +72,8 @@ export function DebugPanel(props: DebugPanelProps) {
   };
 
   const handleCopySnapshot = async () => {
-    const text = buildSnapshotText();
-    if (navigator.clipboard?.writeText) {
-      await navigator.clipboard.writeText(text);
-      return;
-    }
-    const textarea = document.createElement("textarea");
-    textarea.value = text;
-    textarea.style.position = "fixed";
-    textarea.style.top = "-1000px";
-    textarea.style.left = "-1000px";
-    document.body.appendChild(textarea);
-    textarea.focus();
-    textarea.select();
-    document.execCommand("copy");
-    textarea.remove();
+    const copied = await copyText(buildSnapshotText());
+    setSnapshotError(copied ? null : "Unable to copy snapshot.");
   };
 
   const handleLoadSnapshot = () => {
@@ -93,8 +82,13 @@ export function DebugPanel(props: DebugPanelProps) {
       setSnapshotError(result.error);
       return;
     }
+    const deal = snapshotDeal(result.value);
+    if (!deal) {
+      setSnapshotError("Snapshot does not match the seed, bids or play history. Export a new snapshot including history.");
+      return;
+    }
     setSnapshotError(null);
-    onApplySnapshot(result.value);
+    onApplySnapshot(deal);
   };
 
   const formatRanks = (ranks: number[]) =>
@@ -157,10 +151,9 @@ export function DebugPanel(props: DebugPanelProps) {
       >
         <Bug className="h-4 w-4" />
       </Button>
-      <div
+      {open && <div
         className={
-          "fixed right-0 top-0 z-50 h-full w-[90vw] max-w-[380px] border-l bg-background shadow-lg transition-transform duration-200 " +
-          (open ? "translate-x-0" : "translate-x-full")
+          "fixed right-0 top-0 flex flex-col z-50 h-full w-[90vw] max-w-[380px] border-l bg-background shadow-lg"
         }
       >
         <div className="flex items-center justify-between border-b px-3 py-2">
@@ -175,7 +168,7 @@ export function DebugPanel(props: DebugPanelProps) {
             <X className="h-4 w-4" />
           </Button>
         </div>
-        <div className="h-full overflow-y-auto p-3">
+        <div className="min-h-0 flex-1 overflow-y-auto p-3">
           <div className="rounded-lg border bg-card p-3 text-sm shadow-sm">
             <div className="text-[11px] font-semibold uppercase tracking-wide text-muted-foreground">Debug</div>
             <div className="mt-2 space-y-2">
@@ -237,7 +230,7 @@ export function DebugPanel(props: DebugPanelProps) {
                         {breakdown.total.toFixed(1)})
                       </summary>
                       <div className="mt-2 space-y-2">
-                        {renderLabeled("Hand", formatHand(hands[seat]) || "-")}
+                        {renderLabeled("Opening hand", formatHand(hands[seat]) || "-")}
                         {renderLabeled("Suit totals", renderSuitTotals(breakdown))}
                         {SUITS.map((suit) => {
                           if (trump.enabled && suit === trump.suit) return null;
@@ -287,7 +280,7 @@ export function DebugPanel(props: DebugPanelProps) {
             </div>
           </div>
         </div>
-      </div>
+      </div>}
     </>
   );
 }

@@ -30,6 +30,7 @@ export function SeedInput(props: SeedInputProps) {
     <div className="relative" ref={menuRef}>
       <input
         type="text"
+        aria-label="Seed"
         inputMode="numeric"
         value={value}
         onChange={(e) => {
@@ -40,7 +41,7 @@ export function SeedInput(props: SeedInputProps) {
           if (seedHistory.length) setMenuOpen(true);
         }}
         onKeyDown={(e) => {
-          if (e.key === "Enter") onApply();
+          if (e.key === "Enter") { setMenuOpen(false); onApply(); }
           if (e.key === "Escape") setMenuOpen(false);
         }}
         className="h-8 w-32 rounded-md border bg-background px-2 pr-6 text-xs"

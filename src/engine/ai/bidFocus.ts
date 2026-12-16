@@ -1,4 +1,4 @@
-import { compareCardsInTrick, isTrump, trickLeadSuit } from "../rules";
+import { compareCardsInTrick, isTrump, trickLeadSuit, winningPlay } from "../rules";
 import { createVoidGrid, type VoidGrid } from "../state";
 import { SEATS } from "../types";
 import type { CardT, PlayT, Seat, Suit, TrumpConfig } from "../types";
@@ -31,7 +31,7 @@ export function chooseCardToPlayForBid(
     // Following a trick:
     // - If we still need tricks, attempt to win with the lowest winning card.
     //   Prefer winning off-trump to conserve trump when possible.
-    // - Otherwise, dump the lowest card to avoid accidental wins.
+    // - Otherwise, shed the highest card that still loses.
     if (needsTricks) {
       const winning = lowestWinningCard(legalCards, ctx.trick, ctx.trump);
       if (winning) {
@@ -213,13 +213,7 @@ function highestLosingCard(cards: CardT[], trick: PlayT[], trump: TrumpConfig): 
   if (trick.length === 0) return null;
   const leadSuit = trickLeadSuit(trick);
   if (!leadSuit) return null;
-  let currentBest = trick[0].card;
-  for (let i = 1; i < trick.length; i++) {
-    const challenger = trick[i].card;
-    if (compareCardsInTrick(challenger, currentBest, leadSuit, trump) === 1) {
-      currentBest = challenger;
-    }
-  }
+  const currentBest = winningPlay(trick, trump).card;
   let best: CardT | null = null;
   let bestScore = Number.NEGATIVE_INFINITY;
   for (const card of cards) {
@@ -238,14 +232,7 @@ function highestWinningCard(cards: CardT[], trick: PlayT[], trump: TrumpConfig):
   const leadSuit = trickLeadSuit(trick);
   if (!leadSuit) return null;
 
-  let currentBest = trick[0].card;
-  for (let i = 1; i < trick.length; i++) {
-    const challenger = trick[i].card;
-    if (compareCardsInTrick(challenger, currentBest, leadSuit, trump) === 1) {
-      currentBest = challenger;
-    }
-  }
-
+  const currentBest = winningPlay(trick, trump).card;
   let bestWin: CardT | null = null;
   for (const card of cards) {
     if (compareCardsInTrick(card, currentBest, leadSuit, trump) !== 1) continue;
@@ -265,14 +252,7 @@ function lowestWinningCard(cards: CardT[], trick: PlayT[], trump: TrumpConfig): 
   const leadSuit = trickLeadSuit(trick);
   if (!leadSuit) return null;
 
-  let currentBest = trick[0].card;
-  for (let i = 1; i < trick.length; i++) {
-    const challenger = trick[i].card;
-    if (compareCardsInTrick(challenger, currentBest, leadSuit, trump) === 1) {
-      currentBest = challenger;
-    }
-  }
-
+  const currentBest = winningPlay(trick, trump).card;
   let bestWin: CardT | null = null;
   for (const card of cards) {
     if (compareCardsInTrick(card, currentBest, leadSuit, trump) !== 1) continue;

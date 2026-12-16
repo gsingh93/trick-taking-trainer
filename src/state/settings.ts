@@ -40,8 +40,8 @@ export function loadSettings(storageKey: string): Partial<Settings> {
     if (!raw) return {};
     const data = JSON.parse(raw) as Record<string, unknown>;
     const next: Partial<Settings> = {};
-    if (typeof data.dealSeed === "number" && Number.isFinite(data.dealSeed) && data.dealSeed >= 0) {
-      next.dealSeed = Math.floor(data.dealSeed) >>> 0;
+    if (typeof data.dealSeed === "number" && isValidSeed(data.dealSeed)) {
+      next.dealSeed = data.dealSeed;
     }
     if (typeof data.seedInput === "string") next.seedInput = data.seedInput;
     if (Array.isArray(data.seedHistory)) {
@@ -79,7 +79,7 @@ export function loadSettings(storageKey: string): Partial<Settings> {
     if (typeof data.aiEnabled === "boolean") next.aiEnabled = data.aiEnabled;
     if (data.aiMode === "random" || data.aiMode === "bidding") next.aiMode = data.aiMode;
     if (typeof data.aiDelayMs === "number" && Number.isFinite(data.aiDelayMs) && data.aiDelayMs >= 0) {
-      next.aiDelayMs = Math.floor(data.aiDelayMs);
+      next.aiDelayMs = Math.min(2147483647, Math.floor(data.aiDelayMs));
     }
     if (typeof data.pauseBeforeNextTrick === "boolean") {
       next.pauseBeforeNextTrick = data.pauseBeforeNextTrick;
@@ -136,4 +136,49 @@ export function persistSettings(storageKey: string, settings: Settings) {
   } catch {
     // Ignore storage errors (quota, private mode).
   }
+}
+
+export const SETTINGS_KEY = "trick-taking-trainer:settings";
+
+export function initialSettings(): Settings {
+  const saved = loadSettings(SETTINGS_KEY);
+  const dealSeed = saved.dealSeed ?? Math.floor(Math.random() * 1_000_000_000);
+  return {
+    modeOpenHandVerify: false,
+    voidTrackingEnabled: true,
+    voidTrackingSuits: [...SUITS],
+    voidPromptSkipLowImpact: true,
+    voidPromptOnlyWhenLeading: true,
+    voidPromptScope: "per-suit",
+    suitCountPromptEnabled: false,
+    suitCountPromptSuits: [...SUITS],
+    suitCountSkipSelfOffSuit: false,
+    checkErrorsEnabled: true,
+    winIntentPromptEnabled: false,
+    winIntentWarnTrump: true,
+    winIntentWarnHonorsOnly: true,
+    winIntentMinRank: 10,
+    aiEnabled: true,
+    aiMode: "bidding",
+    aiDelayMs: 500,
+    aiPlayMe: false,
+    pauseBeforeNextTrick: true,
+    firstSeat: "Me",
+    firstSeatRandom: false,
+    trump: { enabled: false, suit: "S", mustBreak: true },
+    seatLabelMode: "compass",
+    suitOrderMode: "poker",
+    suitStyleMode: "classic",
+    darkMode: false,
+    sortAscending: true,
+    settingsOpen: !window.matchMedia("(max-width: 767px)").matches,
+    ...saved,
+    dealSeed,
+    seedInput: String(dealSeed),
+    seedHistory: (saved.seedHistory ?? []).filter(isValidSeed).slice(0, 10),
+  };
+}
+
+export function isValidSeed(seed: number) {
+  return Number.isInteger(seed) && seed >= 0 && seed <= 0xffffffff;
 }

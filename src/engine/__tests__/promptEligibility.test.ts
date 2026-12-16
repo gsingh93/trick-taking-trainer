@@ -120,7 +120,6 @@ describe("getVoidPromptLead", () => {
 });
 
 function baseWinIntentArgs(): WinIntentEligibilityArgs {
-  const honorRemainingBySuit: Record<Suit, Rank[]> = { S: [], H: [11, 12, 13, 14], D: [], C: [] };
   const context: PromptContext = {
     trick: [makePlay("Left", makeCard("H", 9, "H9"))],
     trickNo: 2,
@@ -139,7 +138,7 @@ function baseWinIntentArgs(): WinIntentEligibilityArgs {
     card: makeCard("H", 12, "H12"),
     seat: "Me",
     aiPlayMe: false,
-    honorRemainingBySuit,
+    trickHistory: [],
     settings,
   };
 }
@@ -339,5 +338,30 @@ describe("getSuitCountPromptSuit", () => {
   it("returns the lead suit when the first off-suit occurs", () => {
     const args = baseSuitCountArgs();
     expect(getSuitCountPromptSuit(args)).toBe("H");
+  });
+});
+
+describe("trump and void edge cases", () => {
+  it("keeps void questions when I led my last card of that suit", () => {
+    const args = baseVoidArgs();
+    args.settings.skipLowImpact = true;
+    args.settings.onlyWhenLeading = true;
+    args.context.trick[0].seat = "Me";
+    args.context.hands.Me = [];
+    expect(getVoidPromptLead(args)?.leadSuit).toBe("H");
+  });
+
+  it("asks about an ace when every remaining opponent has shown out and can trump", () => {
+    const args = baseWinIntentArgs();
+    args.context.trick = [];
+    args.context.trump = { enabled: true, suit: "S", mustBreak: true };
+    args.card = makeCard("H", 14, "H14");
+    for (const row of Object.values(args.context.actualVoid)) row.H = true;
+    expect(shouldPromptWinIntent(args)).toBe(true);
+    args.settings.warnTrump = false;
+    expect(shouldPromptWinIntent(args)).toBe(false);
+    args.settings.warnTrump = true;
+    args.context.hands.Me = Array.from({ length: 13 }, (_, i) => makeCard("S", (i + 2) as Rank, "S" + (i + 2)));
+    expect(shouldPromptWinIntent(args)).toBe(false);
   });
 });

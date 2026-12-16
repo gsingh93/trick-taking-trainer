@@ -115,6 +115,8 @@ export function PromptOverlays(props: PromptOverlaysProps) {
     onCancelIntentPrompt,
   } = props;
 
+  if (isViewingHistory) return null;
+
   const renderPeekToggle = (promptId: "bid" | "suit" | "void" | "intent") => {
     const isPeeking = peekPrompt === promptId;
     return (
@@ -146,7 +148,7 @@ export function PromptOverlays(props: PromptOverlaysProps) {
           <div className="text-sm font-medium">Enter your bid</div>
           <div className="grid grid-cols-[minmax(0,1fr)_auto] items-center gap-2">
             <Select value={bidInput} onValueChange={(v) => setBidInput(v)}>
-              <SelectTrigger className="h-8">
+              <SelectTrigger aria-label="Your bid" className="h-8">
                 <SelectValue />
               </SelectTrigger>
               <SelectContent>
@@ -207,7 +209,7 @@ export function PromptOverlays(props: PromptOverlaysProps) {
                 setSuitCountMismatch(false);
               }}
             >
-              <SelectTrigger className="h-8">
+              <SelectTrigger aria-label="Remaining cards" className="h-8">
                 <SelectValue />
               </SelectTrigger>
               <SelectContent>
@@ -243,7 +245,6 @@ export function PromptOverlays(props: PromptOverlaysProps) {
 
   const renderVoidPrompt = () => {
     if (!voidTrackingEnabled || !leadPromptActive || !leadPromptSuit) return null;
-    if (isViewingHistory) return null;
     const isPeeking = peekPrompt === "void";
     const hoverPeekClass = supportsHover ? " peer-hover:pointer-events-none peer-hover:opacity-20" : "";
     return (

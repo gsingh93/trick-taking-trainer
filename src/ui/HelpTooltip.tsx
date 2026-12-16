@@ -50,6 +50,10 @@ export function HelpTooltip({ text }: { text: string }) {
           if (canHover) setOpen(true);
         }}
         aria-label="Help"
+        aria-expanded={open}
+        onFocus={() => { if (canHover) setOpen(true); }}
+        onBlur={() => setOpen(false)}
+        onKeyDown={(event) => { if (event.key === "Escape") setOpen(false); }}
       >
         ?
       </button>

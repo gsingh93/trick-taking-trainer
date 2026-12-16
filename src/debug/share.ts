@@ -1,15 +1,8 @@
-import type { BidState } from "@/engine/phase/bidding";
-import type { GameState } from "@/engine/state";
-import type { TrumpConfig } from "@/engine/types";
+import { gzipSync, gunzipSync } from "fflate";
+import type { Deal } from "@/engine/session";
+import { validateDeal } from "@/engine/validateDeal";
 
-export type SharePayload = {
-  v: 1;
-  seed: number;
-  aiMode: "random" | "bidding";
-  trump: TrumpConfig;
-  game: GameState;
-  bidState: BidState | null;
-};
+export type SharePayload = Deal & { v: 1 };
 
 const textEncoder = new TextEncoder();
 const textDecoder = new TextDecoder();
@@ -34,51 +27,26 @@ function fromBase64Url(value: string): Uint8Array {
   return bytes;
 }
 
-async function streamToBytes(stream: ReadableStream<Uint8Array>): Promise<Uint8Array> {
-  const response = new Response(stream);
-  const buffer = await response.arrayBuffer();
-  return new Uint8Array(buffer);
+// A full 13-trick deal is under 8 KiB. Bound both the link and decoded data.
+const maxBytes = 32 * 1024;
+
+export function encodeSharePayload(payload: SharePayload): string {
+  return toBase64Url(gzipSync(textEncoder.encode(JSON.stringify(payload))));
 }
 
-async function compressBytes(bytes: Uint8Array): Promise<Uint8Array> {
-  if (typeof CompressionStream === "undefined") return bytes;
-  const stream = new ReadableStream({
-    start(controller) {
-      controller.enqueue(bytes);
-      controller.close();
-    },
-  });
-  const compressed = stream.pipeThrough(new CompressionStream("gzip"));
-  return streamToBytes(compressed);
-}
-
-async function decompressBytes(bytes: Uint8Array): Promise<Uint8Array> {
-  if (typeof DecompressionStream === "undefined") return bytes;
-  const stream = new ReadableStream({
-    start(controller) {
-      controller.enqueue(bytes);
-      controller.close();
-    },
-  });
-  const decompressed = stream.pipeThrough(new DecompressionStream("gzip"));
-  return streamToBytes(decompressed);
-}
-
-export async function encodeSharePayload(payload: SharePayload): Promise<string> {
-  const json = JSON.stringify(payload);
-  const bytes = textEncoder.encode(json);
-  const compressed = await compressBytes(bytes);
-  return toBase64Url(compressed);
-}
-
-export async function decodeSharePayload(encoded: string): Promise<SharePayload | null> {
+export function decodeSharePayload(encoded: string): SharePayload | null {
+  if (!encoded || encoded.length > maxBytes * 2) return null;
   try {
     const bytes = fromBase64Url(encoded);
-    const decompressed = await decompressBytes(bytes);
-    const json = textDecoder.decode(decompressed);
-    const parsed = JSON.parse(json) as SharePayload;
-    if (!parsed || parsed.v !== 1) return null;
-    return parsed;
+    // Older browsers wrote uncompressed JSON without a format prefix.
+    const raw = bytes[0] === 0x1f && bytes[1] === 0x8b
+      ? gunzipSync(bytes, { out: new Uint8Array(maxBytes + 1) })
+      : bytes;
+    if (raw.length > maxBytes) return null;
+    const parsed = JSON.parse(textDecoder.decode(raw));
+    if (parsed?.v !== 1) return null;
+    const deal = validateDeal(parsed);
+    return deal && { v: 1, ...deal };
   } catch {
     return null;
   }

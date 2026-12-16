@@ -64,13 +64,21 @@ describe("state", () => {
 
   it("advanceToNextTrick clears the trick and increments the number", () => {
     const base = initGameState(1);
-    const advanced = advanceToNextTrick({
-      ...base,
-      trickNo: 4,
-      trick: [{ seat: "Me", card: { suit: "H", rank: 2, id: "H2" } }],
-    });
+    const trump: TrumpConfig = { enabled: false, suit: "S", mustBreak: true };
+    let game = base;
+    for (let i = 0; i < 4; i++) {
+      expect(advanceToNextTrick(game)).toBe(game);
+      const seat = game.turn;
+      const legal = computeLegalBySeat(game, trump)[seat];
+      const card = game.hands[seat].find((c) => legal.has(c.id))!;
+      game = applyPlay(game, { seat, card }, trump);
+    }
+    expect(advanceToNextTrick(game)).toBe(game);
+    const advanced = advanceToNextTrick(resolveTrick(game, trump));
     expect(advanced.trick).toHaveLength(0);
-    expect(advanced.trickNo).toBe(5);
+    expect(advanced.trickNo).toBe(2);
+    expect(advanced.turn).toBe("Right");
+    expect(resetTrick(advanced, trump)).toBe(advanced);
   });
 
   it("resetTrick restores cards and leader", () => {

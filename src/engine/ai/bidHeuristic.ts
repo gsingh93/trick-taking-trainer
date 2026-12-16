@@ -4,7 +4,7 @@ import type { CardT, Rank, Suit, TrumpConfig } from "../types";
  * Bidding heuristic overview (trump-enabled rules):
  * - Compute suit-by-suit honor winners using a "sacrifice" model.
  *   - Honors are counted as +1 when you have enough low cards in that suit
- *     to draw higher missing honors. If you're one sacrifice short, count +0.5.
+ *     to draw higher missing honors. If you're up to one sacrifice short, count +0.5.
  * - For the trump suit, treat 10+ as honors and apply the same sacrifice logic.
  *   Short-suit bonuses (singletons +1.5, doubletons +1) are applied first and
  *   consume trump sacrifices before counting trump honor winners. After that,
@@ -54,8 +54,8 @@ function scoreHonorWinners(
     if (missingHigher <= effectiveSacrifices) {
       points += 1;
       winnerPointsByHonor[honor.rank] = 1;
-    } else if (missingHigher === effectiveSacrifices + 1) {
-      // One sacrifice short: treat the honor as a half winner.
+    } else if (missingHigher <= effectiveSacrifices + 1) {
+      // Up to one sacrifice short (short-suit bonuses can consume half a sacrifice): treat the honor as a half winner.
       points += 0.5;
       winnerPointsByHonor[honor.rank] = 0.5;
     } else {
@@ -192,7 +192,7 @@ export function buildBidBreakdown(hand: CardT[], trump: TrumpConfig): BidBreakdo
     const remainingTrumpBonus = Math.max(0, remainingTrump - 3);
     total += trumpScore.points + shortBonusApplied + remainingTrumpBonus;
     // Leftover low trump after supporting honors and short-suit bonus.
-    trumpLeftover = Math.max(0, trumpScore.sacrifices - shortBonusApplied);
+    trumpLeftover = Math.max(0, trumpScore.effectiveSacrifices - trumpScore.maxMissingHigher);
     trumpInfo = {
       suit: trump.suit,
       honorRanks: TRUMP_HONORS,

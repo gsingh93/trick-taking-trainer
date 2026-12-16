@@ -42,6 +42,7 @@ export function isBiddingComplete(state: BidState): boolean {
 }
 
 export function submitBid(state: BidState, seat: Seat, bid: number): BidState {
+  if (!Number.isInteger(bid) || bid < 0 || bid > 13) return state;
   const current = currentBidder(state);
   if (!current || current !== seat) return state;
   const nextIndex = state.index + 1;

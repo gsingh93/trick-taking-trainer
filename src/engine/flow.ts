@@ -1,30 +1,16 @@
+import type { Session } from "./session";
+
 export type PlayGate = {
-  leadPromptActive: boolean;
-  suitCountPromptActive: boolean;
-  awaitContinue: boolean;
-  handComplete: boolean;
+  phase: Session["phase"]["type"];
+  blocked: boolean;
   isViewingHistory: boolean;
-  biddingActive: boolean;
-  biddingComplete: boolean;
+  trickLength: number;
 };
 
-export function canPlayCard(args: PlayGate): boolean {
-  return (
-    !args.leadPromptActive &&
-    !args.suitCountPromptActive &&
-    !args.awaitContinue &&
-    !args.handComplete &&
-    !args.isViewingHistory &&
-    (!args.biddingActive || args.biddingComplete)
-  );
+export function canPlayCard(gate: PlayGate): boolean {
+  return gate.phase === "playing" && !gate.blocked && !gate.isViewingHistory && gate.trickLength < 4;
 }
 
-export type AdvanceGate = {
-  awaitContinue: boolean;
-  handComplete: boolean;
-  isViewingHistory: boolean;
-};
-
-export function canAdvanceTrick(args: AdvanceGate): boolean {
-  return args.awaitContinue && !args.handComplete && !args.isViewingHistory;
+export function canAdvanceTrick(gate: PlayGate): boolean {
+  return gate.phase === "paused" && !gate.blocked && !gate.isViewingHistory;
 }

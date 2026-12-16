@@ -1,8 +1,7 @@
 import type { CardT, PlayT, Rank, Seat, Suit, TrumpConfig } from "./types";
-import { remainingHonorsInSuit } from "./training";
-import { trickLeadSuit } from "./rules";
+import { isTrump, trickLeadSuit } from "./rules";
 import type { VoidGrid } from "./state";
-import { remainingOpponentSeats, remainingPlayersVoidInSuit } from "./voids";
+import { remainingOpponentSeats } from "./voids";
 
 export function remainingHigherRanksInSuit(
   card: CardT,
@@ -51,30 +50,29 @@ export function evaluateWinIntent(args: {
     actualVoid,
   } = args;
   const leadSuit = trickLeadSuit(trick) ?? card.suit;
-  const handSuitRanks = new Set(hand.filter((c) => c.suit === leadSuit).map((c) => c.rank));
-  const honors = remainingHonorsInSuit(trickHistory, trick, leadSuit).filter(
-    (r) => r > card.rank && !handSuitRanks.has(r)
-  );
-  const higherRanks = winIntentWarnHonorsOnly
-    ? honors
-    : remainingHigherRanksInSuit(card, leadSuit, trickHistory, trick, hand);
+  const remaining = remainingOpponentSeats(trick);
+  const canFollow = remaining.some((seat) => !actualVoid[seat][card.suit]);
+  // A ruff can only be beaten by a higher trump. A known void in the
+  // led suit prevents following but can make a ruff possible.
+  const higherRanks = canFollow
+    ? remainingHigherRanksInSuit(card, card.suit, trickHistory, trick, hand)
+        .filter((rank) => !winIntentWarnHonorsOnly || rank >= 11)
+    : [];
   const honorWarning = higherRanks.length > 0;
-  let trumpWarning = false;
   const trumpThreats: Seat[] = [];
-  if (
-    winIntentWarnTrump &&
-    trump.enabled &&
-    leadSuit !== trump.suit &&
-    !remainingPlayersVoidInSuit(leadSuit, "Me", trick, actualVoid, true)
-  ) {
-    const remaining = remainingOpponentSeats(trick);
-    trumpWarning = remaining.some((seat) => actualVoid[seat][leadSuit] && !actualVoid[seat][trump.suit]);
-    for (const seat of remaining) {
-      if (actualVoid[seat][leadSuit] && !actualVoid[seat][trump.suit]) {
-        trumpThreats.push(seat as Seat);
+  if (winIntentWarnTrump && trump.enabled && !isTrump(card, trump) && leadSuit !== trump.suit) {
+    const seen = new Set<Rank>();
+    for (const c of hand) if (c.suit === trump.suit) seen.add(c.rank);
+    for (const { card: c } of [...trickHistory.flat(), ...trick]) {
+      if (c.suit === trump.suit) seen.add(c.rank);
+    }
+    if (seen.size < 13) {
+      for (const seat of remaining) {
+        if (actualVoid[seat][leadSuit] && !actualVoid[seat][trump.suit]) trumpThreats.push(seat);
       }
     }
   }
+  const trumpWarning = trumpThreats.length > 0;
   if (honorWarning && trumpWarning) {
     return { warning: "This card can be beaten by a higher card or trump", higherRanks, trumpThreats };
   }

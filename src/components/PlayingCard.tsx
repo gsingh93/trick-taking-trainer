@@ -35,10 +35,13 @@ export function PlayingCard({
   const sel = selected ? " ring-2 ring-foreground/60" : "";
   const win = highlight ? " ring-2 ring-amber-400" : "";
 
+  const Face = onClick ? "button" : "div";
   return (
-    <div
+    <Face
+      type={onClick ? "button" : undefined}
       title={title}
-      onClick={disabled ? undefined : onClick}
+      disabled={onClick ? disabled : undefined}
+      onClick={onClick}
       className={
         base +
         " " +
@@ -53,6 +56,6 @@ export function PlayingCard({
         {rankGlyph(c.rank)}
         {suitGlyph(c.suit)}
       </span>
-    </div>
+    </Face>
   );
 }

@@ -93,8 +93,8 @@ export function HeaderBar(props: HeaderBarProps) {
                 <Link className="h-4 w-4" />
               </Button>
             </div>
-            {seedError ? <div className="mt-1 text-xs text-destructive">{seedError}</div> : null}
-            {shareError ? <div className="mt-1 text-xs text-destructive">{shareError}</div> : null}
+            {seedError ? <div role="alert" className="mt-1 text-xs text-destructive">{seedError}</div> : null}
+            {shareError ? <div role="alert" className="mt-1 text-xs text-destructive">{shareError}</div> : null}
           </div>
         </div>
       </div>

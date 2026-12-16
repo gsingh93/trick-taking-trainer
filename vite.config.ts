@@ -6,15 +6,16 @@ const srcPath = decodeURIComponent(
   srcUrl.pathname.replace(/^\/([A-Za-z]:)/, "$1")
 );
 
-export default defineConfig(({ command }) => ({
-  base: command === "build" ? "/trick-taking-trainer/" : "/",
+export default defineConfig(({ command, isPreview }) => ({
+  base: command === "build" || isPreview ? "/trick-taking-trainer/" : "/",
   plugins: [react()],
   test: {
     coverage: {
       provider: "v8",
+      include: ["src/**/*.{ts,tsx}"],
       reporter: ["text", "html", "json-summary"],
       reportsDirectory: "coverage",
-      exclude: ["dist/**", "node_modules/**"],
+      exclude: ["**/*.d.ts", "**/__tests__/**"],
     },
   },
   resolve: {

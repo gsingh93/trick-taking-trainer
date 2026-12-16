@@ -41,7 +41,9 @@ export function isLegalPlay(args: {
   const { hand, card, trick, isLeader, trump, trumpBroken } = args;
 
   // Card must be in hand
-  if (!hand.some((c) => c.id === card.id)) return false;
+  if (trick.length >= 4 || !hand.some((c) =>
+    c.id === card.id && c.suit === card.suit && c.rank === card.rank
+  )) return false;
 
   const lead = trickLeadSuit(trick);
 
@@ -90,7 +92,7 @@ export function compareCardsInTrick(a: CardT, b: CardT, lead: Suit, trump: Trump
   return 0;
 }
 
-export function determineTrickWinner(trick: PlayT[], trump: TrumpConfig): Seat {
+export function winningPlay(trick: PlayT[], trump: TrumpConfig): PlayT {
   const lead = trickLeadSuit(trick);
   if (!lead) throw new Error("Cannot determine winner of empty trick");
 
@@ -100,7 +102,11 @@ export function determineTrickWinner(trick: PlayT[], trump: TrumpConfig): Seat {
     const cmp = compareCardsInTrick(challenger.card, best.card, lead, trump);
     if (cmp === 1) best = challenger;
   }
-  return best.seat;
+  return best;
+}
+
+export function determineTrickWinner(trick: PlayT[], trump: TrumpConfig): Seat {
+  return winningPlay(trick, trump).seat;
 }
 
 export function sameTrick(a: PlayT[], b: PlayT[]): boolean {

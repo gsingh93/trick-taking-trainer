@@ -51,7 +51,7 @@ function renderSwitchRow(row: SwitchRow) {
       ) : (
         <span className="text-sm">{row.label}</span>
       )}
-      <Switch checked={row.checked} onCheckedChange={row.onCheckedChange} disabled={row.disabled} />
+      <Switch aria-label={row.label} checked={row.checked} onCheckedChange={row.onCheckedChange} disabled={row.disabled} />
     </div>
   );
 }
@@ -89,6 +89,8 @@ function renderSuitToggleRow(row: SuitToggleRow, suits: Suit[], suitStyleMode: "
             <button
               key={s}
               type="button"
+              aria-pressed={selected}
+              aria-label={`${row.label} ${suitGlyph(s)}`}
               onClick={() => row.onToggle(s)}
               disabled={row.disabled}
               className={
@@ -153,6 +155,7 @@ type SettingsCardProps = {
   firstSeatRandom: boolean;
   setFirstSeatRandom: (value: boolean) => void;
   firstSeatLocked: boolean;
+  rulesLocked: boolean;
   trump: TrumpConfig;
   setTrump: Dispatch<SetStateAction<TrumpConfig>>;
   suitOrderMode: "bridge" | "poker";
@@ -215,6 +218,7 @@ export function SettingsCard(props: SettingsCardProps) {
     firstSeatRandom,
     setFirstSeatRandom,
     firstSeatLocked,
+    rulesLocked,
     trump,
     setTrump,
     suitOrderMode,
@@ -274,7 +278,7 @@ export function SettingsCard(props: SettingsCardProps) {
         onCheckedChange: setVoidPromptSkipLowImpact,
         disabled: !voidTrackingEnabled || voidPromptOnlyWhenLeading,
         className: !voidTrackingEnabled || voidPromptOnlyWhenLeading ? "opacity-50" : "",
-        tooltip: "Skip prompts when you are last to play or you are void with no trump",
+        tooltip: "On opponent leads, skip prompts when you play last or have neither the led suit nor trump",
       },
     ] satisfies SwitchRow[],
     voidSelects: [
@@ -289,7 +293,7 @@ export function SettingsCard(props: SettingsCardProps) {
             onValueChange={(v) => setVoidPromptScope(v as "global" | "per-suit")}
             disabled={!voidTrackingEnabled}
           >
-            <SelectTrigger className="h-8">
+            <SelectTrigger aria-label="Prompt after first void" className="h-8">
               <SelectValue />
             </SelectTrigger>
             <SelectContent>
@@ -315,7 +319,7 @@ export function SettingsCard(props: SettingsCardProps) {
         onCheckedChange: setSuitCountSkipSelfOffSuit,
         disabled: !suitCountPromptEnabled,
         className: !suitCountPromptEnabled ? "opacity-50" : "",
-        tooltip: "Skip the prompt when you are the first player to discard off-suit in that suit",
+        tooltip: "Skip the prompt if you discard off-suit anywhere in the trick",
       },
     ] satisfies SwitchRow[],
     suitCountSuitFilter: [
@@ -370,7 +374,7 @@ export function SettingsCard(props: SettingsCardProps) {
             onValueChange={(v) => setWinIntentMinRank(Number(v) as Rank)}
             disabled={!winIntentPromptEnabled}
           >
-            <SelectTrigger className="h-8">
+            <SelectTrigger aria-label="Win intent minimum rank" className="h-8">
               <SelectValue />
             </SelectTrigger>
             <SelectContent>
@@ -434,7 +438,7 @@ export function SettingsCard(props: SettingsCardProps) {
             onValueChange={(v) => setAiMode(v as "random" | "bidding")}
             disabled={handInProgress}
           >
-            <SelectTrigger className="h-8">
+            <SelectTrigger aria-label="AI mode" className="h-8">
               <SelectValue />
             </SelectTrigger>
             <SelectContent>
@@ -472,7 +476,7 @@ export function SettingsCard(props: SettingsCardProps) {
             onValueChange={(v) => setFirstSeat(v as Seat)}
             disabled={firstSeatLocked || firstSeatRandom}
           >
-            <SelectTrigger className="h-8">
+            <SelectTrigger aria-label="First leader" className="h-8">
               <SelectValue />
             </SelectTrigger>
             <SelectContent>
@@ -513,7 +517,7 @@ export function SettingsCard(props: SettingsCardProps) {
             onValueChange={(v) => setTrump((t) => ({ ...t, suit: v as Suit }))}
             disabled={!trump.enabled}
           >
-            <SelectTrigger className="h-8">
+            <SelectTrigger aria-label="Trump suit" className="h-8">
               <SelectValue />
             </SelectTrigger>
             <SelectContent>
@@ -541,7 +545,7 @@ export function SettingsCard(props: SettingsCardProps) {
         label: "Suit order",
         select: (
           <Select value={suitOrderMode} onValueChange={(v) => setSuitOrderMode(v as "bridge" | "poker")}>
-            <SelectTrigger className="h-8">
+            <SelectTrigger aria-label="Suit order" className="h-8">
               <SelectValue />
             </SelectTrigger>
             <SelectContent>
@@ -576,7 +580,7 @@ export function SettingsCard(props: SettingsCardProps) {
         label: "Suit colors",
         select: (
           <Select value={suitStyleMode} onValueChange={(v) => setSuitStyleMode(v as "classic" | "distinct")}>
-            <SelectTrigger className="h-8">
+            <SelectTrigger aria-label="Suit colors" className="h-8">
               <SelectValue />
             </SelectTrigger>
             <SelectContent>
@@ -616,7 +620,7 @@ export function SettingsCard(props: SettingsCardProps) {
         label: "Seat labels",
         select: (
           <Select value={seatLabelMode} onValueChange={(v) => setSeatLabelMode(v as "relative" | "compass")}>
-            <SelectTrigger className="h-8">
+            <SelectTrigger aria-label="Seat labels" className="h-8">
               <SelectValue />
             </SelectTrigger>
             <SelectContent>
@@ -678,6 +682,7 @@ export function SettingsCard(props: SettingsCardProps) {
         <div className={"grid grid-cols-[minmax(0,1fr)_auto] gap-2 " + (!aiEnabled ? "opacity-50" : "")}>
           <span className="text-sm">AI delay (ms)</span>
           <input
+            aria-label="AI delay (ms)"
             type="number"
             min={0}
             step={250}
@@ -689,7 +694,7 @@ export function SettingsCard(props: SettingsCardProps) {
               if (raw.trim() === "") return;
               const n = Number(raw);
               if (Number.isFinite(n) && n >= 0) {
-                setAiDelayMs(Math.floor(n));
+                setAiDelayMs(Math.min(2147483647, Math.floor(n)));
               }
             }}
             onBlur={() => {
@@ -708,6 +713,7 @@ export function SettingsCard(props: SettingsCardProps) {
 
         <Separator />
 
+        {rulesLocked && <p className="text-xs text-muted-foreground">Trump settings apply to the next new hand.</p>}
         {settingsRows.trump.slice(0, 1).map(renderSwitchRow)}
         {settingsRows.trumpSelects.map(renderSelectRow)}
 

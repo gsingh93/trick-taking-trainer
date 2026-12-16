@@ -30,7 +30,7 @@ export function HelpCard() {
               players' hands.
             </li>
             <li>
-              Win intent prompt: when enabled and you play a card above the minimum rank, you choose if you intend to win.
+              Win intent prompt: when enabled and you play a card at or above the minimum rank, you choose if you intend to win.
               If yes, the app warns when your card can be beaten based on known information. You can still play it but the
               goal is to make sure you are aware of the risk.
             </li>

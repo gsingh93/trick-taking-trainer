@@ -1,8 +1,8 @@
-import { canFollowSuit, compareCardsInTrick, isTrump, nextSeat, trickLeadSuit } from "./rules";
+import { canFollowSuit, compareCardsInTrick, isTrump, nextSeat, trickLeadSuit, winningPlay } from "./rules";
 import { shouldPromptSuitCount } from "./state";
 import { OPPONENTS, type CardT, type PlayT, type Rank, type Seat, type Suit, type TrumpConfig } from "./types";
 import type { VoidGrid } from "./state";
-import { anyRemainingVoidInSuit, remainingPlayersVoidInSuit } from "./voids";
+import { evaluateWinIntent } from "./winIntent";
 
 export type PromptContext = {
   trick: PlayT[];
@@ -35,7 +35,7 @@ export function getVoidPromptLead(args: VoidPromptEligibilityArgs): { leadSeat: 
   const leadSeat = context.trick[0].seat;
   const leadSuit = context.trick[0].card.suit;
   if (!settings.suits.includes(leadSuit)) return null;
-  if (settings.skipLowImpact) {
+  if (settings.skipLowImpact && leadSeat !== "Me") {
     const lastSeat = nextSeat(nextSeat(nextSeat(leadSeat)));
     // If we're last, the void prompt won't change our decision.
     if (lastSeat === "Me") return null;
@@ -66,7 +66,7 @@ export type WinIntentEligibilityArgs = {
   card: CardT;
   seat: Seat;
   aiPlayMe: boolean;
-  honorRemainingBySuit: Record<Suit, Rank[]>;
+  trickHistory: PlayT[][];
   settings: WinIntentSettings;
 };
 
@@ -95,49 +95,14 @@ export function getSuitCountPromptSuit(args: { context: SuitCountContext; settin
 }
 
 
-function currentTrickHasAllHigherHonors(card: CardT, suit: Suit, trick: PlayT[]): boolean {
-  if (card.rank >= 14) return false;
-  const ranksInTrick = new Set(trick.filter((t) => t.card.suit === suit).map((t) => t.card.rank));
-  const higherHonors = ([11, 12, 13, 14] as Rank[]).filter((r) => r > card.rank);
-  return higherHonors.every((r) => ranksInTrick.has(r));
-}
-
-function higherHonorsAllInHand(
-  card: CardT,
-  suit: Suit,
-  honorRemainingBySuit: Record<Suit, Rank[]>,
-  hand: CardT[]
-): boolean {
-  if (card.rank >= 14) return false;
-  const remaining = honorRemainingBySuit[suit].filter((r) => r > card.rank);
-  if (!remaining.length) return false;
-  const handRanks = new Set(hand.filter((c) => c.suit === suit).map((c) => c.rank));
-  return remaining.every((r) => handRanks.has(r));
-}
-
-function higherCardsAllInHand(card: CardT, suit: Suit, hand: CardT[]): boolean {
-  if (card.rank >= 14) return false;
-  const handRanks = new Set(hand.filter((c) => c.suit === suit).map((c) => c.rank));
-  for (let r = card.rank + 1; r <= 14; r += 1) {
-    if (!handRanks.has(r as Rank)) return false;
-  }
-  return true;
-}
-
 function alreadyLosingTrick(card: CardT, suit: Suit, trick: PlayT[], trump: TrumpConfig): boolean {
   if (!trick.length) return false;
-  let currentBest = trick[0].card;
-  for (let i = 1; i < trick.length; i++) {
-    const challenger = trick[i].card;
-    if (compareCardsInTrick(challenger, currentBest, suit, trump) === 1) {
-      currentBest = challenger;
-    }
-  }
+  const currentBest = winningPlay(trick, trump).card;
   return compareCardsInTrick(card, currentBest, suit, trump) === -1;
 }
 
 export function shouldPromptWinIntent(args: WinIntentEligibilityArgs): boolean {
-  const { context, card, seat, aiPlayMe, honorRemainingBySuit, settings } = args;
+  const { context, card, seat, aiPlayMe, trickHistory, settings } = args;
   if (!settings.enabled) return false;
   if (seat !== "Me") return false;
   if (aiPlayMe) return false;
@@ -146,20 +111,16 @@ export function shouldPromptWinIntent(args: WinIntentEligibilityArgs): boolean {
   if (context.trickNo === 1) return false;
   if (card.rank < settings.minRank) return false;
   const leadSuit = trickLeadSuit(context.trick) ?? card.suit;
-  // If an ace is led and no remaining opponents are void, there's no immediate threat.
-  if (card.rank === 14 && !anyRemainingVoidInSuit(leadSuit, seat, context.trick, context.actualVoid, false)) {
-    return false;
-  }
-  // Don't prompt when all higher honors have already appeared this trick.
-  if (currentTrickHasAllHigherHonors(card, leadSuit, context.trick)) return false;
-  // Don't prompt when warning only about honors and all higher honors are already in hand.
-  if (settings.warnHonorsOnly && higherHonorsAllInHand(card, leadSuit, honorRemainingBySuit, context.hands.Me)) {
-    return false;
-  }
-  if (!settings.warnHonorsOnly && higherCardsAllInHand(card, leadSuit, context.hands.Me)) return false;
-  // If we're already losing, the prompt isn't useful.
   if (alreadyLosingTrick(card, leadSuit, context.trick, context.trump)) return false;
-  // If everyone left is void, we can't be beaten in-suit.
-  if (remainingPlayersVoidInSuit(leadSuit, seat, context.trick, context.actualVoid, false)) return false;
-  return true;
+  const assessment = evaluateWinIntent({
+    card,
+    trickHistory,
+    trick: context.trick,
+    hand: context.hands.Me,
+    trump: context.trump,
+    actualVoid: context.actualVoid,
+    winIntentWarnHonorsOnly: settings.warnHonorsOnly,
+    winIntentWarnTrump: settings.warnTrump,
+  });
+  return assessment.warning !== null;
 }

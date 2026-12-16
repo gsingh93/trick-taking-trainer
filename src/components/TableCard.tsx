@@ -4,7 +4,8 @@ import { Card, CardContent, CardHeader, CardTitle } from "@/components/ui/card";
 import { Button } from "@/components/ui/button";
 import { Badge } from "@/components/ui/badge";
 import { sortHand } from "@/engine/rules";
-import type { CardT, PlayT, Seat, Suit } from "@/engine/types";
+import { suitGlyph } from "@/ui/cardUtils";
+import type { CardT, PlayT, Seat, Suit, TrumpConfig } from "@/engine/types";
 import { PlayingCard } from "@/components/PlayingCard";
 import { Eye, EyeOff } from "lucide-react";
 
@@ -114,6 +115,7 @@ function SeatPanel({
             size="sm"
             variant="outline"
             className="gap-2 text-emerald-600 border-emerald-600 md:text-foreground md:border-border"
+            aria-label={`${isRevealed ? "Hide" : "Reveal"} ${label}`}
             onClick={onToggleReveal}
             disabled={disableReveal}
           >
@@ -222,6 +224,8 @@ function HandCol({
 }
 
 type TableCardProps = {
+  trump: TrumpConfig;
+  trumpBroken: boolean;
   seatLabels: Record<Seat, string>;
   displayHands: Record<Seat, CardT[]>;
   displayTricksWon: Record<Seat, number>;
@@ -254,6 +258,8 @@ type TableCardProps = {
 export function TableCard(props: TableCardProps) {
   const {
     seatLabels,
+    trump,
+    trumpBroken,
     displayHands,
     displayTricksWon,
     displayTurn,
@@ -314,13 +320,17 @@ export function TableCard(props: TableCardProps) {
                 size="sm"
                 className="bg-emerald-600 text-white hover:bg-emerald-700"
                 onClick={onResetTrick}
-                disabled={isViewingHistory}
+                disabled={isViewingHistory || displayTrick.length === 0}
               >
                 Reset trick
               </Button>
             </div>
             <div className="pl-0.5 text-xs text-muted-foreground">
-              {isViewingHistory ? `Viewing trick ${displayTrickNo}` : `Trick ${trickNo}`}
+              <span>{isViewingHistory ? `Viewing trick ${displayTrickNo}` : `Trick ${trickNo}`}</span>
+              {" · "}
+              <span>{trump.enabled
+                ? `Trump ${suitGlyph(trump.suit)}${trump.mustBreak ? trumpBroken ? " (broken)" : " (unbroken)" : ""}`
+                : "No trump"}</span>
             </div>
           </div>
         </CardTitle>
@@ -394,6 +404,15 @@ export function TableCard(props: TableCardProps) {
           <div className="flex w-full items-center justify-center self-center px-0 sm:px-[2px]">
             <div
               className="relative flex aspect-square w-full min-w-[180px] items-center justify-center rounded-xl border bg-emerald-600/80 p-2 shadow-inner sm:p-3"
+              role={canAdvance ? "button" : undefined}
+              tabIndex={canAdvance ? 0 : undefined}
+              aria-label={canAdvance ? "Continue to next trick" : undefined}
+              onKeyDown={canAdvance ? (event) => {
+                if (event.key === "Enter" || event.key === " ") {
+                  event.preventDefault();
+                  onAdvanceTrick();
+                }
+              } : undefined}
               onClick={canAdvance ? onAdvanceTrick : undefined}
             >
               <div className="absolute right-2 top-2 text-white">

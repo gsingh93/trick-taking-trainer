@@ -196,3 +196,19 @@ describe("winIntent", () => {
     expect(result.higherRanks).toEqual([]);
   });
 });
+
+it("only counts higher trumps when ruffing, excluding played and held cards", () => {
+  const card: CardT = { suit: "D", rank: 11, id: "D11" };
+  const actualVoid = createVoidGrid();
+  actualVoid.Left.S = true;
+  const args: Parameters<typeof evaluateWinIntent>[0] = {
+    card, actualVoid,
+    hand: [card, { suit: "D", rank: 12, id: "D12" }, { suit: "D", rank: 14, id: "D14" }],
+    trickHistory: [[{ seat: "Across", card: { suit: "D", rank: 13, id: "D13" } }]],
+    trick: [{ seat: "Right", card: { suit: "S", rank: 4, id: "S4" } }],
+    trump: { enabled: true, suit: "D", mustBreak: true },
+    winIntentWarnHonorsOnly: true, winIntentWarnTrump: true,
+  };
+  expect(evaluateWinIntent(args)).toEqual({ warning: null, higherRanks: [], trumpThreats: [] });
+  expect(evaluateWinIntent({ ...args, trickHistory: [] }).higherRanks).toEqual([13]);
+});

@@ -1,10 +1,15 @@
 import type { CardT, Hands, PlayT, Rank, Seat, Suit, TrumpConfig } from "@/engine/types";
-import { sortHand } from "@/engine/rules";
+import { validateDeal } from "@/engine/validateDeal";
+import type { Deal } from "@/engine/session";
+import { initBidState, submitBid } from "@/engine/phase/bidding";
+import { sortHand, nextSeat } from "@/engine/rules";
 import { rankGlyph, suitGlyph } from "@/ui/cardUtils";
 
 type SnapshotParseSuccess = {
   ok: true;
   value: {
+    history: PlayT[][];
+    aiMode: Deal["aiMode"];
     seed: number;
     trickNo: number;
     leader: Seat;
@@ -25,17 +30,7 @@ type SnapshotParseFailure = {
 
 export type SnapshotParseResult = SnapshotParseSuccess | SnapshotParseFailure;
 export type SnapshotData = SnapshotParseSuccess["value"];
-export type SnapshotBuildArgs = {
-  seed: number;
-  trickNo: number;
-  leader: Seat;
-  turn: Seat;
-  trump: TrumpConfig;
-  trumpBroken: boolean;
-  bids: Record<Seat, number | null>;
-  tricksWon: Record<Seat, number>;
-  trick: PlayT[];
-  hands: Hands;
+export type SnapshotBuildArgs = SnapshotData & {
   seatLabels: Record<Seat, string>;
   suitOrder: Suit[];
   sortAscending: boolean;
@@ -43,6 +38,10 @@ export type SnapshotBuildArgs = {
 
 function parseSeatLabel(value: string, seatLabels: Record<Seat, string>): Seat | null {
   const trimmed = value.trim();
+  const compass = ["West", "North", "East", "South"];
+  const relative: Seat[] = ["Left", "Across", "Right", "Me"];
+  const alternate = relative.find((seat, i) => seat === trimmed || compass[i] === trimmed);
+  if (alternate) return alternate;
   const entries = Object.entries(seatLabels) as [Seat, string][];
   for (const [seat, label] of entries) {
     if (label.toLowerCase() === trimmed.toLowerCase()) return seat;
@@ -92,7 +91,7 @@ function parseCardToken(token: string): CardT | null {
       break;
     default: {
       const parsed = Number(rankStr);
-      if (Number.isFinite(parsed) && parsed >= 2 && parsed <= 10) {
+      if (Number.isInteger(parsed) && parsed >= 2 && parsed <= 10) {
         rank = parsed as Rank;
       }
       break;
@@ -141,16 +140,18 @@ export function parseSnapshotText(
   const turnValue = parseSeatLabel(turnLine.split(":")[1] ?? "", seatLabels);
   const trumpValue = trumpLine.split(":")[1]?.trim() ?? "";
 
-  if (!Number.isFinite(seedValue) || seedValue < 0) {
+  if (!Number.isInteger(seedValue) || seedValue > 0xffffffff || seedValue < 0) {
     return { ok: false, error: "Seed must be a valid non-negative number." };
   }
-  if (!Number.isFinite(trickValue) || trickValue < 1) {
+  if (!Number.isInteger(trickValue) || trickValue < 1 || trickValue > 13) {
     return { ok: false, error: "Trick must be a positive number." };
   }
   if (!leaderValue || !turnValue) {
     return { ok: false, error: "Leader or Turn does not match current seat labels." };
   }
 
+  const breakLine = findLine("Must break:");
+  if (breakLine) mustBreak = breakLine === "Must break: yes";
   let parsedTrump: TrumpConfig = { enabled: false, suit: "S", mustBreak };
   let parsedTrumpBroken = false;
   if (trumpValue.toLowerCase() !== "none") {
@@ -180,7 +181,7 @@ export function parseSnapshotText(
       continue;
     }
     const value = Number(trimmedValue);
-    if (!Number.isFinite(value)) {
+    if (!Number.isInteger(value) || value < 0 || value > 13) {
       return { ok: false, error: "Bids section must include numeric values or '?'." };
     }
     bids[seat] = value;
@@ -195,7 +196,7 @@ export function parseSnapshotText(
       return { ok: false, error: "Tricks Won section has an unknown seat label." };
     }
     const value = Number(valuePart.trim());
-    if (!Number.isFinite(value)) {
+    if (!Number.isInteger(value) || value < 0 || value > 13) {
       return { ok: false, error: "Tricks Won values must be numeric." };
     }
     tricksWon[seat] = value;
@@ -237,9 +238,29 @@ export function parseSnapshotText(
     hands[seat] = cards;
   }
 
+  const history: PlayT[][] = [];
+  for (const line of parseSectionLines(lines, "History:")) {
+    const [label, cards] = line.split(":");
+    const first = parseSeatLabel(label, seatLabels);
+    if (!first || !cards) return { ok: false, error: "Invalid history leader." };
+    let seat = first;
+    const plays: PlayT[] = [];
+    for (const token of cards.trim().split(/\s+/)) {
+      const card = parseCardToken(token);
+      if (!card) return { ok: false, error: "Invalid history card." };
+      plays.push({ seat, card });
+      seat = nextSeat(seat);
+    }
+    history.push(plays);
+  }
+  const mode = findLine("AI mode:")?.slice("AI mode:".length).trim();
+  const aiMode = mode ?? (Object.values(bids).every((bid) => bid == null) ? "random" : "bidding");
+  if (aiMode !== "random" && aiMode !== "bidding") return { ok: false, error: "Invalid AI mode." };
   return {
     ok: true,
     value: {
+      history,
+      aiMode,
       seed: Math.floor(seedValue) >>> 0,
       trickNo: trickValue,
       leader: leaderValue,
@@ -291,6 +312,13 @@ export function buildSnapshotText(args: SnapshotBuildArgs): string {
     `Leader: ${seatLabels[leader]}`,
     `Turn: ${seatLabels[turn]}`,
     `Trump: ${trumpStatus}`,
+    `Must break: ${trump.mustBreak ? "yes" : "no"}`,
+    `AI mode: ${args.aiMode}`,
+    "",
+    "History:",
+    ...args.history.map((plays) =>
+      `  ${seatLabels[plays[0].seat]}: ${plays.map(({ card }) => rankGlyph(card.rank) + suitGlyph(card.suit)).join(" ")}`
+    ),
     "",
     "Bids:",
     ...Object.keys(bids).map((seat) => `  ${seatLabels[seat as Seat]}: ${bidLine(seat as Seat)}`),
@@ -308,4 +336,34 @@ export function buildSnapshotText(args: SnapshotBuildArgs): string {
     "",
   ];
   return lines.join("\n");
+}
+
+
+export function snapshotDeal(snapshot: SnapshotData): Deal | null {
+  const { seed, aiMode, trump, bids, history, ...state } = snapshot;
+  const firstSeat = history[0]?.[0]?.seat ?? state.trick[0]?.seat ?? state.leader;
+  let bidState = null;
+  if (aiMode === "bidding") {
+    bidState = initBidState(firstSeat);
+    for (const seat of bidState.order) {
+      const bid = bids[seat];
+      if (bid == null) continue;
+      const next = submitBid(bidState, seat, bid);
+      if (next === bidState) return null;
+      bidState = next;
+    }
+  } else if (Object.values(bids).some((bid) => bid !== null)) {
+    return null;
+  }
+  const start = state.trick[0]?.seat ?? state.leader;
+  return validateDeal({
+    seed, aiMode, trump, bidState,
+    game: {
+      ...state,
+      trickHistory: history,
+      trickStartLeader: start,
+      trickStartTurn: start,
+      handComplete: history.length === 13,
+    },
+  });
 }

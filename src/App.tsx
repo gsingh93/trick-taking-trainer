@@ -1,55 +1,20 @@
-import { useEffect, useMemo, useRef, useState } from "react";
-import { chooseCardToPlay } from "@/engine/ai/random";
-import { shouldRunAi } from "@/engine/ai/logic";
+import { useCallback, useEffect, useMemo, useReducer, useState } from "react";
 import { canAdvanceTrick, canPlayCard } from "@/engine/flow";
-import { chooseCardToPlayForBid } from "@/engine/ai/bidFocus";
 import { buildBidBreakdown, estimateBid } from "@/engine/ai/bidHeuristic";
-import { remainingHonorsInSuit } from "@/engine/training";
 import { evaluateWinIntent } from "@/engine/winIntent";
 import { determineTrickWinner } from "@/engine/rules";
-import {
-  getVoidPromptLead,
-  getSuitCountPromptSuit,
-  shouldPromptWinIntent,
-  type PromptContext,
-  type VoidTrackingSettings,
-} from "@/engine/prompts";
-import { buildDeck, createRng, dealNewHands } from "@/engine/deck";
-import {
-  initGameState,
-  applyPlay,
-  resolveTrick,
-  advanceToNextTrick,
-  resetTrick,
-  buildHistorySnapshot,
-  computeLegalBySeat,
-  computeActualVoid,
-  isPlayLegal,
-  isHandInProgress,
-  type GameState,
-  type VoidGrid,
-} from "@/engine/state";
-import {
-  currentBidder,
-  buildBidOrder,
-  initBidState,
-  isBiddingComplete,
-  submitBid,
-  evaluateExactBids,
-  type BidState,
-} from "@/engine/phase/bidding";
-import {
-  SUITS,
-  OPPONENTS,
-  SEATS,
-  type Suit,
-  type Opp,
-  type Seat,
-  type Rank,
-  type CardT,
-  type PlayT,
-  type TrumpConfig,
-} from "@/engine/types";
+import { getVoidPromptLead, shouldPromptWinIntent } from "@/engine/prompts";
+import { createRng, dealNewHands } from "@/engine/deck";
+import { computeLegalBySeat, computeActualVoid, isHandInProgress } from "@/engine/state";
+import { currentBidder, evaluateExactBids } from "@/engine/phase/bidding";
+import { openingSeat, replayDeal, restoreDeal, sessionReducer, startDeal, type Session } from "@/engine/session";
+import { SUITS, OPPONENTS, SEATS, type Suit, type Opp, type Seat, type Rank, type CardT, type PlayT, type TrumpConfig } from "@/engine/types";
+import { decodeSharePayload } from "@/debug/share";
+import { buildSnapshotText } from "@/debug/snapshot";
+import { initialSettings, isValidSeed, persistSettings, SETTINGS_KEY, type Settings } from "@/state/settings";
+import { createVoidSelections } from "@/state/promptState";
+import { copyShareLink as writeShareLink } from "@/state/shareHelpers";
+import { useGameTimers } from "@/state/useGameTimers";
 import { rankGlyph, suitGlyph } from "@/ui/cardUtils";
 import { SettingsCard } from "@/components/SettingsCard";
 import { TrickHistoryCard } from "@/components/TrickHistoryCard";
@@ -59,59 +24,6 @@ import { DebugPanel } from "@/components/DebugPanel";
 import { PromptOverlays } from "@/components/PromptOverlays";
 import { HeaderBar } from "@/components/HeaderBar";
 import { SettingsPanel } from "@/components/SettingsPanel";
-import { type SnapshotData } from "@/debug/snapshot";
-import { decodeSharePayload, type SharePayload } from "@/debug/share";
-import { loadSettings, persistSettings, type Settings } from "@/state/settings";
-import {
-  createVoidSelections,
-  resetForDeal as resetDealState,
-  resetSuitCountPrompt as resetSuitCountPromptState,
-  resetVoidPrompt as resetVoidPromptState,
-  resetWinIntentPrompt as resetWinIntentPromptState,
-  type DealResetArgs,
-  type PromptResetters,
-  type VoidSelections,
-} from "@/state/promptState";
-import {
-  applySharePayload as applySharePayloadState,
-  buildSnapshotTextPayload,
-  copyShareLink as copyShareLinkState,
-  type ShareApplyActions,
-} from "@/state/shareHelpers";
-
-/**
- * Generic trick engine (v1)
- * - Standard must-follow: if you can follow lead suit, you must.
- * - Optional trump with:
- *   - Trump suit
- *   - Must break (cannot lead trump until broken, unless only trump remains)
- * - Winner of last trick leads next.
- *
- * Reset trick behavior (implemented):
- * - Cancels any pending resolution timer
- * - Returns played trick cards to their owners' hands
- * - Restores leader/turn to the state at the start of the trick
- */
-
-type BidResultDisplay = Record<Seat, { label: string; className: string }> | null;
-
-type HistoryViewContext = {
-  isViewingHistory: boolean;
-  snapshot: ReturnType<typeof buildHistorySnapshot> | null;
-  display: {
-    bidResult: BidResultDisplay;
-    hands: Record<Seat, CardT[]>;
-    leader: Seat;
-    turn: Seat;
-    tricksWon: Record<Seat, number>;
-    trick: PlayT[];
-    trickNo: number;
-    handComplete: boolean;
-    trumpBroken: boolean;
-  };
-};
-
-const SETTINGS_KEY = "trick-taking-trainer:settings";
 
 function formatWinIntentDetails(args: {
   higherRanks: Rank[];
@@ -137,180 +49,81 @@ function pickFirstSeat(preferred: Seat, randomize: boolean): Seat {
   return SEATS[Math.floor(Math.random() * SEATS.length)];
 }
 
+const hiddenHands = { Left: false, Across: false, Right: false, Me: true };
+const invalidLink = "This share link is incomplete or invalid.";
+
+function initialDeal(settings: Settings) {
+  const { hash } = window.location;
+  const shared = hash.startsWith("#state=") && decodeSharePayload(hash.slice(7));
+  const session = shared ? restoreDeal(shared) : startDeal(
+    settings.dealSeed, pickFirstSeat(settings.firstSeat, settings.firstSeatRandom), settings.aiMode, settings.trump
+  );
+  return { session, error: shared === null ? invalidLink : null, imported: !!shared };
+}
+
 export default function App() {
-  const initialSettings = useMemo(() => loadSettings(SETTINGS_KEY), []);
-  const initialSeed = initialSettings.dealSeed ?? Math.floor(Math.random() * 1_000_000_000);
-  const initialFirstSeat = initialSettings.firstSeat ?? "Me";
-  const initialFirstSeatRandom = initialSettings.firstSeatRandom ?? false;
-  const initialPickedSeat = pickFirstSeat(initialFirstSeat, initialFirstSeatRandom);
+  const [settings, setSettings] = useState(initialSettings);
+  const {
+    modeOpenHandVerify, voidTrackingEnabled, voidTrackingSuits, voidPromptSkipLowImpact,
+    voidPromptOnlyWhenLeading, voidPromptScope, suitCountPromptEnabled, suitCountPromptSuits,
+    suitCountSkipSelfOffSuit, checkErrorsEnabled, winIntentPromptEnabled, winIntentWarnTrump,
+    winIntentWarnHonorsOnly, winIntentMinRank, aiEnabled, aiPlayMe, aiDelayMs, pauseBeforeNextTrick,
+    seatLabelMode, suitOrderMode, suitStyleMode, sortAscending, darkMode, settingsOpen, seedHistory,
+  } = settings;
+  const update = <K extends keyof Settings>(key: K) => (value: Settings[K]) =>
+    setSettings((prev) => ({ ...prev, [key]: value }));
+  useEffect(() => persistSettings(SETTINGS_KEY, settings), [settings]);
+  useEffect(() => {
+    document.documentElement.classList.toggle("dark", darkMode);
+  }, [darkMode]);
 
-  const [modeOpenHandVerify, setModeOpenHandVerify] = useState(
-    () => initialSettings.modeOpenHandVerify ?? false
-  );
-  const [debugAutoPlay, setDebugAutoPlay] = useState(false);
-  const [voidTrackingEnabled, setVoidTrackingEnabled] = useState(
-    () => initialSettings.voidTrackingEnabled ?? true
-  );
-  const [voidTrackingSuits, setVoidTrackingSuits] = useState<Suit[]>(
-    () => initialSettings.voidTrackingSuits ?? [...SUITS]
-  );
-  const [voidPromptSkipLowImpact, setVoidPromptSkipLowImpact] = useState(
-    () => initialSettings.voidPromptSkipLowImpact ?? true
-  );
-  const [darkMode, setDarkMode] = useState(() => initialSettings.darkMode ?? false);
-  const [suitCountPromptEnabled, setSuitCountPromptEnabled] = useState(
-    () => initialSettings.suitCountPromptEnabled ?? false
-  );
-  const [suitCountPromptSuits, setSuitCountPromptSuits] = useState<Suit[]>(
-    () => initialSettings.suitCountPromptSuits ?? [...SUITS]
-  );
-  const [suitCountSkipSelfOffSuit, setSuitCountSkipSelfOffSuit] = useState(
-    () => initialSettings.suitCountSkipSelfOffSuit ?? false
-  );
-  const [checkErrorsEnabled, setCheckErrorsEnabled] = useState(
-    () => initialSettings.checkErrorsEnabled ?? true
-  );
-  const [voidPromptScope, setVoidPromptScope] = useState<"global" | "per-suit">(
-    () => initialSettings.voidPromptScope ?? "per-suit"
-  );
-  const [suitOrderMode, setSuitOrderMode] = useState<"bridge" | "poker">(
-    () => initialSettings.suitOrderMode ?? "poker"
-  );
-  const [sortAscending, setSortAscending] = useState(() => initialSettings.sortAscending ?? true);
-  const [suitStyleMode, setSuitStyleMode] = useState<"classic" | "distinct">(
-    () => initialSettings.suitStyleMode ?? "classic"
-  );
-  const [aiEnabled, setAiEnabled] = useState(() => initialSettings.aiEnabled ?? true);
-  const [aiMode, setAiMode] = useState<"random" | "bidding">(
-    () => initialSettings.aiMode ?? "bidding"
-  );
-  const [aiDelayMs, setAiDelayMs] = useState(() => initialSettings.aiDelayMs ?? 500);
-  const [aiDelayInput, setAiDelayInput] = useState(() =>
-    String(initialSettings.aiDelayMs ?? 500)
-  );
-  const [pauseBeforeNextTrick, setPauseBeforeNextTrick] = useState(
-    () => initialSettings.pauseBeforeNextTrick ?? true
-  );
-  const [aiPlayMe, setAiPlayMe] = useState(() => initialSettings.aiPlayMe ?? false);
-  const [aiModeLocked, setAiModeLocked] = useState<"random" | "bidding">(
-    () => initialSettings.aiMode ?? "bidding"
-  );
-  const [bidState, setBidState] = useState<BidState | null>(null);
-  const [bidInput, setBidInput] = useState("0");
-  const lastSuggestedBidRef = useRef<number | null>(null);
-  const [peekPrompt, setPeekPrompt] = useState<null | "bid" | "suit" | "void" | "intent">(null);
-  const [supportsHover, setSupportsHover] = useState(true);
-  const [settingsOpen, setSettingsOpen] = useState(() => {
-    if (typeof initialSettings.settingsOpen === "boolean") return initialSettings.settingsOpen;
-    if (typeof window === "undefined") return true;
-    return window.matchMedia("(max-width: 767px)").matches ? false : true;
-  });
-  const [winIntentPromptEnabled, setWinIntentPromptEnabled] = useState(
-    () => initialSettings.winIntentPromptEnabled ?? false
-  );
-  const [winIntentWarnTrump, setWinIntentWarnTrump] = useState(
-    () => initialSettings.winIntentWarnTrump ?? true
-  );
-  const [winIntentWarnHonorsOnly, setWinIntentWarnHonorsOnly] = useState(
-    () => initialSettings.winIntentWarnHonorsOnly ?? true
-  );
-  const [winIntentMinRank, setWinIntentMinRank] = useState<Rank>(
-    () => initialSettings.winIntentMinRank ?? 10
-  );
-  const [voidPromptOnlyWhenLeading, setVoidPromptOnlyWhenLeading] = useState(
-    () => initialSettings.voidPromptOnlyWhenLeading ?? true
-  );
-  const [seatLabelMode, setSeatLabelMode] = useState<"relative" | "compass">(
-    () => initialSettings.seatLabelMode ?? "compass"
-  );
-  const [firstSeat, setFirstSeat] = useState<Seat>(() => initialPickedSeat);
-  const [firstSeatPreference, setFirstSeatPreference] = useState<Seat>(() => initialFirstSeat);
-  const [firstSeatRandom, setFirstSeatRandom] = useState(() => initialFirstSeatRandom);
-  const firstSeatConfigRef = useRef({
-    preference: initialFirstSeat,
-    random: initialFirstSeatRandom,
-    dealSeed: initialSeed,
-  });
-  const [awaitContinue, setAwaitContinue] = useState(false);
+  const [initial] = useState(() => initialDeal(settings));
+  const [session, dispatch] = useReducer(sessionReducer, initial.session);
+  const [imported, setImported] = useState(initial.imported);
+  const { game, phase, bidState, seed: dealSeed, aiMode, trump } = session;
+  const { hands, trickHistory, trick, trickNo, handComplete, tricksWon } = game;
+  const firstSeat = openingSeat(game);
+  const handInProgress = isHandInProgress(game);
+  const biddingActive = aiMode === "bidding";
+  const biddingComplete = phase.type !== "bidding";
+  const activeBidder = bidState ? currentBidder(bidState) : null;
+  const firstSeatLocked = handInProgress || (biddingActive && biddingComplete);
+  const rulesLocked = handInProgress || !!bidState?.index;
+  const awaitContinue = phase.type === "paused";
+  const isResolving = phase.type === "resolving";
+  const [bidOverride, setBidOverride] = useState<string | null>(null);
+  const bidInput = bidOverride ?? (aiEnabled && aiPlayMe && activeBidder === "Me"
+    ? String(estimateBid(hands.Me, trump)) : "0");
 
-  const [trump, setTrump] = useState<TrumpConfig>(() => {
-    return (
-      initialSettings.trump ?? {
-        enabled: false,
-        suit: "S",
-        mustBreak: true,
-      }
-    );
-  });
-
-  const [dealSeed, setDealSeed] = useState(() => initialSeed);
-  const [seedInput, setSeedInput] = useState(() => initialSettings.seedInput ?? String(initialSeed));
-  const [seedHistory, setSeedHistory] = useState<number[]>(() => {
-    const initial = initialSettings.seedHistory ?? [];
-    const next = initial.filter((value) => Number.isFinite(value) && value >= 0);
-    return next.slice(0, 10);
-  });
+  const [seedInput, setSeedInput] = useState(String(dealSeed));
   const [seedError, setSeedError] = useState<string | null>(null);
-  const [shareError, setShareError] = useState<string | null>(null);
-  const [game, setGame] = useState<GameState>(() => {
-    const base = initGameState(initialSeed);
-    return {
-      ...base,
-      leader: initialPickedSeat,
-      turn: initialPickedSeat,
-      trickStartLeader: initialPickedSeat,
-      trickStartTurn: initialPickedSeat,
-    };
-  });
+  const [shareError, setShareError] = useState(initial.error);
+  const [aiDelayInput, setAiDelayInput] = useState(String(aiDelayMs));
+  const [reveal, setReveal] = useState(hiddenHands);
   const [viewedTrickIndex, setViewedTrickIndex] = useState<number | null>(null);
   const [viewedTrickStep, setViewedTrickStep] = useState(0);
   const [historyPlaying, setHistoryPlaying] = useState(false);
-  const [leadPromptActive, setLeadPromptActive] = useState(false);
-  const [leadPromptSuit, setLeadPromptSuit] = useState<Suit | null>(null);
-  const [leadPromptLeader, setLeadPromptLeader] = useState<Opp | null>(null);
-  const [leadSelections, setLeadSelections] = useState<VoidSelections>(() => createVoidSelections());
-  const [leadMismatch, setLeadMismatch] = useState<VoidSelections>(() => createVoidSelections());
+  const [debugAutoPlay, setDebugAutoPlay] = useState(false);
+  const [debugPrompt, setDebugPrompt] = useState<"void" | "suit" | null>(null);
+  const [peekPrompt, setPeekPrompt] = useState<null | "bid" | "suit" | "void" | "intent">(null);
+  const [supportsHover, setSupportsHover] = useState(true);
+  const [dismissedLead, setDismissedLead] = useState<PlayT[] | null>(null);
+  const [leadSelections, setLeadSelections] = useState(createVoidSelections);
+  const [leadMismatch, setLeadMismatch] = useState(createVoidSelections);
   const [leadWarning, setLeadWarning] = useState<string | null>(null);
-  const [suitCountPromptActive, setSuitCountPromptActive] = useState(false);
-  const [suitCountPromptSuit, setSuitCountPromptSuit] = useState<Suit | null>(null);
   const [suitCountAnswer, setSuitCountAnswer] = useState("0");
   const [suitCountMismatch, setSuitCountMismatch] = useState(false);
   const [pendingIntentCard, setPendingIntentCard] = useState<CardT | null>(null);
   const [intentWarning, setIntentWarning] = useState<string | null>(null);
   const [intentDetails, setIntentDetails] = useState<string[]>([]);
 
-  const [reveal, setReveal] = useState<Record<Seat, boolean>>({
-    Left: false,
-    Across: false,
-    Right: false,
-    Me: true,
-  });
-
-  const resolveTimerRef = useRef<number | null>(null);
-  const commitAiDelayInput = (rawValue: string) => {
+  function commitAiDelayInput(rawValue: string) {
     const parsed = Number(rawValue);
-    const normalized = Number.isFinite(parsed) && parsed >= 0 ? Math.floor(parsed) : 0;
-    setAiDelayMs(normalized);
-    setAiDelayInput(String(normalized));
-  };
-  const [isResolving, setIsResolving] = useState(false);
+    const value = Number.isFinite(parsed) && parsed >= 0 ? Math.min(2147483647, Math.floor(parsed)) : 0;
+    update("aiDelayMs")(value);
+    setAiDelayInput(String(value));
+  }
 
-  const {
-    hands,
-    trickHistory,
-    leader,
-    turn,
-    trick,
-    trickNo,
-    handComplete,
-    tricksWon,
-  } = game;
-  const handInProgress = isHandInProgress(game);
-  const activeAiMode = handInProgress ? aiModeLocked : aiMode;
-  const biddingActive = activeAiMode === "bidding";
-  const biddingComplete = !biddingActive || (bidState && isBiddingComplete(bidState));
-  const firstSeatLocked = biddingActive ? !!biddingComplete : handInProgress;
-  const activeBidder = bidState ? currentBidder(bidState) : null;
   const bidResults = useMemo(() => {
     if (!bidState || !biddingComplete) return null;
     return evaluateExactBids(bidState.bids, tricksWon);
@@ -328,14 +141,6 @@ export default function App() {
       {} as Record<Seat, { label: string; className: string }>
     );
   }, [handComplete, biddingActive, bidResults]);
-
-  const honorRemainingBySuit = useMemo(() => {
-    const out: Record<Suit, Rank[]> = { S: [], H: [], D: [], C: [] };
-    for (const suit of SUITS) {
-      out[suit] = remainingHonorsInSuit(trickHistory, trick, suit);
-    }
-    return out;
-  }, [trickHistory, trick]);
 
   const shownHands = useMemo(() => {
     const visible: Record<Seat, boolean> = { ...reveal };
@@ -369,7 +174,7 @@ export default function App() {
     return suitOrderMode === "bridge" ? ["S", "H", "D", "C"] : ["C", "D", "H", "S"];
   }, [suitOrderMode]);
 
-  const actualVoid = useMemo<VoidGrid>(() => {
+  const actualVoid = useMemo(() => {
     return computeActualVoid(trickHistory, trick);
   }, [trickHistory, trick]);
 
@@ -377,215 +182,77 @@ export default function App() {
     return OPPONENTS.some((o) => SUITS.some((s) => actualVoid[o][s]));
   }, [actualVoid]);
 
-  useEffect(() => {
-    let active = true;
-    const hash = window.location.hash;
-    if (!hash.startsWith("#state=")) return;
-    const encoded = hash.slice("#state=".length);
-    if (!encoded) return;
-    decodeSharePayload(encoded).then((payload) => {
-      if (!active || !payload) return;
-      applySharePayload(payload);
-    });
-    return () => {
-      active = false;
-    };
+  const legalBySeat = useMemo(() => computeLegalBySeat(game, trump), [game, trump]);
+  const isViewingHistory = viewedTrickIndex != null && viewedTrickIndex < trickHistory.length;
+  const display = isViewingHistory && viewedTrickIndex != null
+    ? replayDeal(session, viewedTrickIndex, viewedTrickStep).game : game;
+  const displayTrickWinner = display.trick.length === 4 ? determineTrickWinner(display.trick, trump) : null;
+  const lead = debugPrompt === "void" ? { leadSeat: "Left" as const, leadSuit: "S" as const }
+    : phase.type === "playing" && dismissedLead !== trick && !debugAutoPlay && !debugPrompt
+      ? getVoidPromptLead({
+          context: { trick, trickNo, hands, trump, actualVoid },
+          settings: {
+            enabled: voidTrackingEnabled, suits: voidTrackingSuits, skipLowImpact: voidPromptSkipLowImpact,
+            onlyWhenLeading: voidPromptOnlyWhenLeading, promptScope: voidPromptScope,
+          },
+          anyVoidObserved,
+        })
+      : null;
+  const leadPromptSuit = lead?.leadSuit ?? null;
+  const leadPromptLeader = lead && lead.leadSeat !== "Me" ? lead.leadSeat : null;
+  const leadPromptActive = !!lead;
+  const suitCountPromptSuit = debugPrompt === "suit" ? "H" : phase.type === "count" ? phase.suit : null;
+  const suitCountPromptActive = !!suitCountPromptSuit;
+  const blocked = leadPromptActive || !!pendingIntentCard || !!debugPrompt;
+  const gate = { phase: phase.type, blocked, isViewingHistory, trickLength: trick.length };
+  const canPlay = canPlayCard(gate);
+  const canAdvance = canAdvanceTrick(gate);
+  useGameTimers({ session, dispatch, settings, debugAutoPlay, isViewingHistory, blocked, actualVoid, legalBySeat });
+
+  const clearQuestions = useCallback(() => {
+    setLeadSelections(createVoidSelections());
+    setLeadMismatch(createVoidSelections());
+    setLeadWarning(null);
+    setSuitCountAnswer("0");
+    setSuitCountMismatch(false);
+    setPendingIntentCard(null);
+    setIntentWarning(null);
+    setIntentDetails([]);
+    setPeekPrompt(null);
+    setDebugPrompt(null);
   }, []);
 
+  const dismissCount = useCallback(() => {
+    clearQuestions();
+    dispatch({ type: "dismissCount" });
+  }, [clearQuestions]);
+
   useEffect(() => {
-    const settings: Settings = {
-      dealSeed,
-      seedInput,
-      seedHistory,
-      modeOpenHandVerify,
-      voidTrackingEnabled,
-      voidTrackingSuits,
-      voidPromptSkipLowImpact,
-      darkMode,
-      suitCountPromptEnabled,
-      suitCountPromptSuits,
-      suitCountSkipSelfOffSuit,
-      checkErrorsEnabled,
-      voidPromptScope,
-      suitOrderMode,
-      suitStyleMode,
-      sortAscending,
-      aiEnabled,
-      aiMode,
-      aiDelayMs,
-      pauseBeforeNextTrick,
-      aiPlayMe,
-      seatLabelMode,
-      firstSeat: firstSeatPreference,
-      firstSeatRandom,
-      winIntentPromptEnabled,
-      winIntentWarnTrump,
-      winIntentWarnHonorsOnly,
-      winIntentMinRank,
-      voidPromptOnlyWhenLeading,
-      settingsOpen,
-      trump,
+    if (phase.type === "count" && (debugAutoPlay || !suitCountPromptEnabled ||
+        !suitCountPromptSuits.includes(phase.suit))) dismissCount();
+  }, [phase, debugAutoPlay, suitCountPromptEnabled, suitCountPromptSuits, dismissCount]);
+
+  useEffect(() => {
+    if (!debugAutoPlay) return;
+    if (handComplete) setDebugAutoPlay(false);
+    else if (canAdvance) dispatch({ type: "advance" });
+  }, [debugAutoPlay, handComplete, canAdvance]);
+
+  useEffect(() => {
+    if (!canAdvance) return;
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.defaultPrevented || e.repeat || e.ctrlKey || e.altKey || e.metaKey) return;
+      if (e.target instanceof Element && e.target.closest(
+        'input, textarea, select, button, a, summary, [role="button"], [contenteditable="true"]'
+      )) return;
+      if (e.key === "Enter" || e.key === " ") {
+        e.preventDefault();
+        dispatch({ type: "advance" });
+      }
     };
-    persistSettings(SETTINGS_KEY, settings);
-  }, [
-    dealSeed,
-    seedInput,
-    seedHistory,
-    modeOpenHandVerify,
-    voidTrackingEnabled,
-    voidTrackingSuits,
-    voidPromptSkipLowImpact,
-    darkMode,
-    suitCountPromptEnabled,
-    suitCountPromptSuits,
-    suitCountSkipSelfOffSuit,
-    checkErrorsEnabled,
-    voidPromptScope,
-    suitOrderMode,
-    suitStyleMode,
-    sortAscending,
-    aiEnabled,
-    aiMode,
-    aiDelayMs,
-    pauseBeforeNextTrick,
-    aiPlayMe,
-    seatLabelMode,
-    firstSeatPreference,
-    firstSeatRandom,
-    winIntentPromptEnabled,
-    winIntentWarnTrump,
-    winIntentWarnHonorsOnly,
-    winIntentMinRank,
-    voidPromptOnlyWhenLeading,
-    settingsOpen,
-    trump,
-  ]);
-
-  const legalBySeat = useMemo(() => {
-    return computeLegalBySeat(game, trump);
-  }, [game, trump]);
-
-  const isViewingHistory =
-    viewedTrickIndex != null && viewedTrickIndex >= 0 && viewedTrickIndex < trickHistory.length;
-  const historySnapshot = useMemo(() => {
-    if (!isViewingHistory || viewedTrickIndex == null) return null;
-    return buildHistorySnapshot(trickHistory, viewedTrickIndex, viewedTrickStep, dealSeed, trump);
-  }, [isViewingHistory, viewedTrickIndex, viewedTrickStep, trickHistory, dealSeed, trump]);
-
-  const historyViewContext: HistoryViewContext = {
-    isViewingHistory,
-    snapshot: historySnapshot,
-    display: {
-      bidResult: isViewingHistory ? null : bidResultDisplay,
-      hands: historySnapshot?.hands ?? hands,
-      leader: historySnapshot?.leader ?? leader,
-      turn: historySnapshot?.turn ?? turn,
-      tricksWon: historySnapshot?.tricksWon ?? tricksWon,
-      trick: historySnapshot?.trick ?? trick,
-      trickNo: historySnapshot?.trickNo ?? trickNo,
-      handComplete: historySnapshot?.handComplete ?? handComplete,
-      trumpBroken: historySnapshot?.trumpBroken ?? game.trumpBroken,
-    },
-  };
-  const displayTrickWinner = useMemo<Seat | null>(() => {
-    if (historyViewContext.display.trick.length !== 4) return null;
-    return determineTrickWinner(historyViewContext.display.trick, trump);
-  }, [historyViewContext.display.trick, trump]);
-
-  const canPlay = canPlayCard({
-    leadPromptActive,
-    suitCountPromptActive,
-    awaitContinue,
-    handComplete,
-    isViewingHistory: historyViewContext.isViewingHistory,
-    biddingActive,
-    biddingComplete: !!biddingComplete,
-  }) && !pendingIntentCard;
-
-  useEffect(() => {
-    document.documentElement.classList.toggle("dark", darkMode);
-  }, [darkMode]);
-
-  useEffect(() => {
-    setAiDelayInput(String(aiDelayMs));
-  }, [aiDelayMs]);
-
-  useEffect(() => {
-    if (!handInProgress) {
-      setAiModeLocked(aiMode);
-    }
-  }, [handInProgress, aiMode]);
-
-  useEffect(() => {
-    if (biddingActive) {
-      setBidState((prev) => prev ?? initBidState(firstSeat));
-      setBidInput("0");
-      lastSuggestedBidRef.current = null;
-    } else if (bidState) {
-      setBidState(null);
-      lastSuggestedBidRef.current = null;
-    }
-  }, [biddingActive, bidState, firstSeat]);
-
-  useEffect(() => {
-    if (!biddingActive || biddingComplete) return;
-    if (!aiPlayMe) return;
-    if (!bidState || activeBidder !== "Me") return;
-    if (bidState.bids.Me != null) return;
-    const suggested = estimateBid(hands.Me, trump);
-    const suggestedStr = String(suggested);
-    const lastSuggested = lastSuggestedBidRef.current;
-    const shouldUpdate = bidInput === "0" || bidInput === String(lastSuggested ?? "");
-    if (!shouldUpdate) return;
-    lastSuggestedBidRef.current = suggested;
-    setBidInput(suggestedStr);
-  }, [activeBidder, aiPlayMe, bidInput, bidState, biddingActive, biddingComplete, hands.Me, trump]);
-
-  useEffect(() => {
-    if (firstSeatLocked) return;
-    const prevConfig = firstSeatConfigRef.current;
-    const configChanged =
-      prevConfig.preference !== firstSeatPreference ||
-      prevConfig.random !== firstSeatRandom ||
-      prevConfig.dealSeed !== dealSeed;
-    let nextSeat = firstSeat;
-    if (firstSeatRandom) {
-      nextSeat = configChanged ? pickFirstSeat(firstSeatPreference, true) : firstSeat;
-    } else {
-      nextSeat = firstSeatPreference;
-    }
-    setFirstSeat(nextSeat);
-    if (!handInProgress && trick.length === 0) {
-      setGame((g) => ({
-        ...g,
-        leader: nextSeat,
-        turn: nextSeat,
-        trickStartLeader: nextSeat,
-        trickStartTurn: nextSeat,
-      }));
-    }
-    if (biddingActive && bidState && !biddingComplete && configChanged) {
-      // Changing the first bidder mid-bidding restarts the bidding sequence.
-      setBidState(initBidState(nextSeat));
-      setBidInput("0");
-    }
-    firstSeatConfigRef.current = {
-      preference: firstSeatPreference,
-      random: firstSeatRandom,
-      dealSeed,
-    };
-  }, [
-    firstSeatPreference,
-    firstSeatRandom,
-    dealSeed,
-    firstSeat,
-    firstSeatLocked,
-    handInProgress,
-    trick.length,
-    biddingActive,
-    biddingComplete,
-    bidState,
-  ]);
+    window.addEventListener("keydown", onKeyDown);
+    return () => window.removeEventListener("keydown", onKeyDown);
+  }, [canAdvance]);
 
   useEffect(() => {
     if (viewedTrickIndex != null && viewedTrickIndex >= trickHistory.length) {
@@ -613,222 +280,82 @@ export default function App() {
     return () => clearTimeout(timer);
   }, [isViewingHistory, historyPlaying, viewedTrickIndex, viewedTrickStep, trickHistory]);
 
-  useEffect(() => {
-    if (!voidTrackingEnabled) {
-      resetVoidPrompt();
-      return;
-    }
-    if (trick.length === 0) {
-      resetVoidPrompt();
-    }
-  }, [voidTrackingEnabled, trick.length]);
-
-  useEffect(() => {
-    if (!leadPromptActive || !leadPromptSuit) return;
-    if (!voidTrackingSuits.includes(leadPromptSuit)) {
-      resetVoidPrompt();
-    }
-  }, [leadPromptActive, leadPromptSuit, voidTrackingSuits]);
-
-  useEffect(() => {
-    if (!suitCountPromptEnabled) {
-      resetSuitCountPrompt();
-    }
-  }, [suitCountPromptEnabled]);
-
-  useEffect(() => {
-    if (!suitCountPromptActive || !suitCountPromptSuit) return;
-    if (!suitCountPromptSuits.includes(suitCountPromptSuit)) {
-      resetSuitCountPrompt();
-    }
-  }, [suitCountPromptActive, suitCountPromptSuit, suitCountPromptSuits]);
-
-  useEffect(() => {
-    const promptContext: PromptContext = {
-      trick,
-      trickNo,
-      hands,
-      trump,
-      actualVoid,
-    };
-    const settings: VoidTrackingSettings = {
-      enabled: voidTrackingEnabled,
-      suits: voidTrackingSuits,
-      skipLowImpact: voidPromptSkipLowImpact,
-      onlyWhenLeading: voidPromptOnlyWhenLeading,
-      promptScope: voidPromptScope,
-    };
-    const leadInfo = getVoidPromptLead({
-      context: promptContext,
-      settings,
-      anyVoidObserved,
-    });
-    if (!leadInfo) {
-      if (leadPromptActive) resetVoidPrompt();
-      return;
-    }
-    setLeadPromptActive(true);
-    setLeadPromptSuit(leadInfo.leadSuit);
-    setLeadPromptLeader(leadInfo.leadSeat === "Me" ? null : leadInfo.leadSeat);
-    setLeadSelections(createVoidSelections());
-    setLeadMismatch(createVoidSelections());
-    setLeadWarning(null);
-  }, [
-    voidTrackingEnabled,
-    voidTrackingSuits,
-    voidPromptSkipLowImpact,
-    voidPromptOnlyWhenLeading,
-    trick,
-    trickNo,
-    actualVoid,
-    anyVoidObserved,
-    voidPromptScope,
-    hands.Me,
-    trump,
-  ]);
-
-  function cancelResolveTimer() {
-    if (resolveTimerRef.current != null) {
-      clearTimeout(resolveTimerRef.current);
-      resolveTimerRef.current = null;
-    }
-  }
-
-  function promptResetters(): PromptResetters {
-    return {
-      setLeadPromptActive,
-      setLeadPromptSuit,
-      setLeadPromptLeader,
-      setLeadSelections,
-      setLeadMismatch,
-      setLeadWarning,
-      setSuitCountPromptActive,
-      setSuitCountPromptSuit,
-      setSuitCountAnswer,
-      setSuitCountMismatch,
-      setPendingIntentCard,
-      setIntentWarning,
-      setIntentDetails,
-    };
-  }
-
-  function resetVoidPrompt() {
-    resetVoidPromptState(promptResetters());
-  }
-
-  function resetSuitCountPrompt() {
-    resetSuitCountPromptState(promptResetters());
-  }
-
-  function resetWinIntentPrompt() {
-    resetWinIntentPromptState(promptResetters());
-  }
-
-  function resetForDeal(seed: number) {
-    cancelResolveTimer();
-    const nextSeat = pickFirstSeat(firstSeatPreference, firstSeatRandom);
-    const dealResetArgs: DealResetArgs = {
-      setDealSeed,
-      setSeedInput,
-      setSeedError,
-      setGame,
-      setBidState,
-      setLeadPromptActive,
-      setSuitCountPromptActive,
-      setPendingIntentCard,
-      setIntentWarning,
-      setIntentDetails,
-      setPeekPrompt,
-      setAwaitContinue,
-      setBidInput,
-      setReveal,
-      makeSeededGame: (nextSeed) => {
-        const base = initGameState(nextSeed);
-        return {
-          ...base,
-          leader: nextSeat,
-          turn: nextSeat,
-          trickStartLeader: nextSeat,
-          trickStartTurn: nextSeat,
-        };
-      },
-    };
-    resetDealState(seed, dealResetArgs);
-    setSeedHistory((prev) => {
-      const next = [seed, ...prev.filter((value) => value !== seed)];
-      return next.slice(0, 10);
-    });
-    setFirstSeat(nextSeat);
+  const replaceDeal = useCallback((next: Session, fromImport: boolean) => {
+    clearQuestions();
+    setDismissedLead(null);
     setViewedTrickIndex(null);
     setViewedTrickStep(0);
     setHistoryPlaying(false);
-    setBidState(aiMode === "bidding" ? initBidState(nextSeat) : null);
-    resetWinIntentPrompt();
-    resetVoidPrompt();
-    resetSuitCountPrompt();
-    setIsResolving(false);
-  }
+    setBidOverride(null);
+    setSeedInput(String(next.seed));
+    setSeedError(null);
+    setShareError(null);
+    setReveal(hiddenHands);
+    setDebugAutoPlay(false);
+    setImported(fromImport);
+    dispatch({ type: "replace", session: next });
+  }, [clearQuestions]);
 
-  function parseSeed(value: string): number | null {
-    if (!value.trim()) return null;
-    const n = Number(value);
-    if (!Number.isFinite(n)) return null;
-    const seed = Math.floor(n);
-    if (seed < 0) return null;
-    return seed >>> 0;
+  useEffect(() => {
+    function loadLink() {
+      if (!window.location.hash.startsWith("#state=")) return;
+      const payload = decodeSharePayload(window.location.hash.slice(7));
+      if (payload) replaceDeal(restoreDeal(payload), true);
+      else setShareError(invalidLink);
+    }
+    window.addEventListener("hashchange", loadLink);
+    return () => window.removeEventListener("hashchange", loadLink);
+  }, [replaceDeal]);
+
+  function resetForDeal(seed: number) {
+    const opening = pickFirstSeat(settings.firstSeat, settings.firstSeatRandom);
+    replaceDeal(startDeal(seed, opening, settings.aiMode, settings.trump), false);
+    setSettings((prev) => ({
+      ...prev, dealSeed: seed, seedInput: String(seed),
+      seedHistory: [seed, ...prev.seedHistory.filter((value) => value !== seed)].slice(0, 10),
+    }));
+    if (window.location.hash.startsWith("#state=")) {
+      window.history.replaceState(null, "", window.location.pathname + window.location.search);
+    }
   }
 
   function applySeedFromInput() {
-    const parsed = parseSeed(seedInput);
-    if (parsed == null) {
-      setSeedError("Enter a non-negative whole number");
+    const seed = Number(seedInput);
+    if (!/^\d+$/.test(seedInput.trim()) || !isValidSeed(seed)) {
+      setSeedError("Enter a whole number from 0 to 4294967295");
       return;
     }
-    setSeedError(null);
-    resetForDeal(parsed);
+    resetForDeal(seed);
   }
 
-  function newSeed() {
-    resetForDeal(Math.floor(Math.random() * 1_000_000_000));
+  function configureOpening(changes: Partial<Pick<Settings, "firstSeat" | "firstSeatRandom" | "aiMode">>) {
+    if (handInProgress) return;
+    const opening = changes.aiMode ? firstSeat : pickFirstSeat(
+      changes.firstSeat ?? settings.firstSeat, changes.firstSeatRandom ?? false
+    );
+    if (changes.firstSeatRandom != null) setImported(false);
+    setSettings((prev) => ({ ...prev, ...changes }));
+    setBidOverride(null);
+    dispatch({ type: "replace", session: startDeal(dealSeed, opening, changes.aiMode ?? aiMode, trump) });
   }
 
-  function resetHand() {
-    resetForDeal(dealSeed);
-  }
-
-  function applySharePayload(payload: SharePayload) {
-    const actions: ShareApplyActions = {
-      cancelResolveTimer,
-      setDealSeed,
-      setSeedInput,
-      setGame,
-      setBidState,
-      setTrump,
-      setAiModeLocked,
-      setViewedTrickIndex,
-      setViewedTrickStep,
-      setHistoryPlaying,
-      resetWinIntentPrompt,
-      resetVoidPrompt,
-      resetSuitCountPrompt,
-      setReveal,
-      setIsResolving,
-      setAwaitContinue,
-    };
-    applySharePayloadState(payload, actions);
+  function configureTrump(change: TrumpConfig | ((prev: TrumpConfig) => TrumpConfig)) {
+    const current = rulesLocked ? settings.trump : trump;
+    const next = typeof change === "function" ? change(current) : change;
+    update("trump")(next);
+    if (!rulesLocked) {
+      dispatch({ type: "replace", session: startDeal(dealSeed, firstSeat, aiMode, next) });
+    }
   }
 
   async function copyShareLink() {
     setShareError(null);
-    const payload: SharePayload = {
-      v: 1,
-      seed: dealSeed,
-      aiMode: activeAiMode,
-      trump,
-      game,
-      bidState,
-    };
-    await copyShareLinkState(payload, (message) => setShareError(message));
+    await writeShareLink({ v: 1, seed: dealSeed, aiMode, trump, game, bidState }, setShareError);
+  }
+
+  function resetVoidPrompt() {
+    setDismissedLead(trick);
+    clearQuestions();
   }
 
   function toggleLeadSelection(o: Opp) {
@@ -863,52 +390,27 @@ export default function App() {
     resetVoidPrompt();
   }
 
-  function remainingSuitCountNotInHand(suit: Suit, state?: GameState): number {
-    const hand = state ? state.hands.Me : hands.Me;
-    const history = state ? state.trickHistory : trickHistory;
-    const inHand = hand.reduce((acc, card) => acc + (card.suit === suit ? 1 : 0), 0);
-    const played = history.reduce(
-      (acc, t) => acc + t.reduce((inner, play) => inner + (play.card.suit === suit ? 1 : 0), 0),
-      0
-    );
-    return Math.max(0, 13 - inHand - played);
-  }
-
   function resumeAfterSuitCountPrompt() {
-    if (isViewingHistory) return;
-    if (!suitCountPromptActive || !suitCountPromptSuit) return;
-    const expected = remainingSuitCountNotInHand(suitCountPromptSuit);
-    const answer = Number(suitCountAnswer);
-    if (!Number.isFinite(answer) || answer !== expected) {
+    if (isViewingHistory || !suitCountPromptSuit) return;
+    const count = (cards: CardT[]) => cards.filter((card) => card.suit === suitCountPromptSuit).length;
+    const expected = 13 - count(hands.Me) - count(trickHistory.flat().map((play) => play.card));
+    if (Number(suitCountAnswer) !== expected) {
       setSuitCountMismatch(true);
       return;
     }
-    resetSuitCountPrompt();
-    setAwaitContinue(false);
-    if (!handComplete) {
-      setGame((g) => advanceToNextTrick(g));
-    }
+    dismissCount();
   }
 
-  function skipSuitCountPrompt() {
-    if (isViewingHistory) return;
-    if (!suitCountPromptActive) return;
-    resetSuitCountPrompt();
-    setAwaitContinue(false);
-    if (!handComplete) {
-      setGame((g) => advanceToNextTrick(g));
-    }
+  function confirmIntentPlay() {
+    if (!pendingIntentCard || isViewingHistory) return;
+    const card = pendingIntentCard;
+    clearQuestions();
+    playCard("Me", card, true);
   }
-
 
   function handleWinIntentDecision(intentToWin: boolean) {
-    if (!pendingIntentCard) return;
-    if (!intentToWin) {
-      const card = pendingIntentCard;
-      resetWinIntentPrompt();
-      tryPlay("Me", card, "human", { skipIntentPrompt: true });
-      return;
-    }
+    if (!pendingIntentCard || isViewingHistory) return;
+    if (!intentToWin) return confirmIntentPlay();
     const assessment = evaluateWinIntent({
       card: pendingIntentCard,
       trickHistory,
@@ -919,12 +421,7 @@ export default function App() {
       winIntentWarnHonorsOnly,
       actualVoid,
     });
-    if (!assessment.warning) {
-      const card = pendingIntentCard;
-      resetWinIntentPrompt();
-      tryPlay("Me", card, "human", { skipIntentPrompt: true });
-      return;
-    }
+    if (!assessment.warning) return confirmIntentPlay();
     const details = formatWinIntentDetails({
       higherRanks: assessment.higherRanks,
       warnHonorsOnly: winIntentWarnHonorsOnly,
@@ -934,344 +431,47 @@ export default function App() {
     setIntentWarning(assessment.warning);
     setIntentDetails(details);
   }
-
-  function confirmIntentPlay() {
-    if (!pendingIntentCard) return;
-    const card = pendingIntentCard;
-    resetWinIntentPrompt();
-    tryPlay("Me", card, "human", { skipIntentPrompt: true });
-  }
-
-  function cancelIntentPrompt() {
-    resetWinIntentPrompt();
-  }
-
-  function submitBidForSeat(seat: Seat, bid: number) {
-    setBidState((prev) => (prev ? submitBid(prev, seat, bid) : prev));
-  }
-
   function toggleRevealSeat(seat: Seat) {
     setReveal((r) => ({ ...r, [seat]: !r[seat] }));
   }
 
-  function toggleSuitSelection(
-    setter: (value: Suit[] | ((prev: Suit[]) => Suit[])) => void,
-    suit: Suit
-  ) {
-    setter((prev) => {
-      const next = prev.includes(suit) ? prev.filter((s) => s !== suit) : [...prev, suit];
-      return SUITS.filter((s) => next.includes(s));
-    });
+
+  function toggleSuitSelection(key: "voidTrackingSuits" | "suitCountPromptSuits", suit: Suit) {
+    const selected = settings[key];
+    update(key)(SUITS.filter((s) => s === suit ? !selected.includes(s) : selected.includes(s)));
   }
 
-  function resolveTrickAfterDelay(completedTrick: PlayT[], historyBeforeTrick: PlayT[][]) {
-    setIsResolving(true);
-    cancelResolveTimer();
-    const promptSuit = isViewingHistory
-      ? null
-      : getSuitCountPromptSuit({
-          context: {
-            trickHistory: historyBeforeTrick,
-            trick: completedTrick,
-            selfSeat: "Me",
-          },
-          settings: {
-            enabled: suitCountPromptEnabled,
-            suits: suitCountPromptSuits,
-            skipIfSelfOffSuit: suitCountSkipSelfOffSuit,
-          },
-        });
-
-    const resolveDelay = debugAutoPlay ? 0 : aiDelayMs;
-    resolveTimerRef.current = window.setTimeout(() => {
-      let resolvedState: GameState | null = null;
-      setGame((g) => {
-        const next = resolveTrick(g, trump);
-        resolvedState = next;
-        return next;
-      });
-
-      const nextState = resolvedState as GameState | null;
-      if (!nextState) return;
-      if (promptSuit && !debugAutoPlay) {
-        setSuitCountPromptActive(true);
-        setSuitCountPromptSuit(promptSuit);
-        setSuitCountAnswer("0");
-        setSuitCountMismatch(false);
-        setIsResolving(false);
-        setAwaitContinue(false);
-        resolveTimerRef.current = null;
-        return;
-      }
-      if (nextState.handComplete) {
-        setIsResolving(false);
-        setAwaitContinue(false);
-        resolveTimerRef.current = null;
-        return;
-      }
-
-      if (pauseBeforeNextTrick && !debugAutoPlay) {
-        // Keep the completed trick visible; wait for user input.
-        setIsResolving(false);
-        setAwaitContinue(true);
-        resolveTimerRef.current = null;
-        return;
-      }
-
-      // Default: advance after the delay.
-      setGame((g) => advanceToNextTrick(g));
-      setIsResolving(false);
-      setAwaitContinue(false);
-      resolveTimerRef.current = null;
-    }, resolveDelay);
-  }
-
-  function tryPlay(
-    seat: Seat,
-    card: CardT,
-    source: "human" | "ai" = "human",
-    opts?: { skipIntentPrompt?: boolean }
-  ) {
-    const bypassPrompts = debugAutoPlay && source === "ai";
-    if (isResolving) return;
-    if (isViewingHistory) return;
-    if (awaitContinue && !bypassPrompts) return;
-    if (handComplete) return;
-    if (biddingActive && !biddingComplete) return;
-    if (pendingIntentCard && source === "human" && !opts?.skipIntentPrompt) return;
-
-    // Only the leader may lead a new trick.
-    if (trick.length === 0 && seat !== leader) return;
-
-    // Require void tracking prompt to be resolved before any play.
-    if (voidTrackingEnabled && leadPromptActive && !bypassPrompts) return;
-    if (suitCountPromptActive && !bypassPrompts) return;
-
-    if (seat !== turn) return;
-
-    // If a human is trying to play an opponent hand, require it to be revealed.
-    if (source === "human" && seat !== "Me" && !shownHands[seat]) return;
-
-    if (
-      source === "human" &&
-      seat === "Me" &&
-      !pendingIntentCard &&
-      !opts?.skipIntentPrompt &&
-      shouldPromptWinIntent({
-        context: {
-          trick,
-          trickNo,
-          hands,
-          trump,
-          actualVoid,
-        },
-        card,
-        seat,
-        aiPlayMe,
-        honorRemainingBySuit,
-        settings: {
-          enabled: winIntentPromptEnabled,
-          minRank: winIntentMinRank,
-          warnHonorsOnly: winIntentWarnHonorsOnly,
-          warnTrump: winIntentWarnTrump,
-        },
-      })
-    ) {
+  function playCard(seat: Seat, card: CardT, confirmed = false) {
+    if (isViewingHistory || phase.type !== "playing" || leadPromptActive || debugPrompt ||
+        (!confirmed && pendingIntentCard) || !shownHands[seat] || !legalBySeat[seat].has(card.id)) return;
+    if (!confirmed && shouldPromptWinIntent({
+      context: { trick, trickNo, hands, trump, actualVoid }, card, seat, trickHistory,
+      aiPlayMe: aiEnabled && aiPlayMe,
+      settings: {
+        enabled: winIntentPromptEnabled, minRank: winIntentMinRank,
+        warnHonorsOnly: winIntentWarnHonorsOnly, warnTrump: winIntentWarnTrump,
+      },
+    })) {
       setPendingIntentCard(card);
-      setIntentWarning(null);
-      setIntentDetails([]);
       return;
     }
-
-    if (
-      !isPlayLegal({
-        state: game,
-        seat,
-        card,
-        trump,
-      })
-    ) {
-      return;
-    }
-
-    const nextTrick = [...trick, { seat, card }];
-    setGame((g) => applyPlay(g, { seat, card }, trump));
-
-    // Advance turn or resolve
-    if (nextTrick.length < 4) {
-      return;
-    }
-
-    // Final card played: keep the trick visible, then resolve after the configured delay.
-    resolveTrickAfterDelay(nextTrick, trickHistory);
+    clearQuestions();
+    dispatch({ type: "play", expected: game, play: { seat, card } });
   }
 
   function resetTrickOnly() {
     if (isViewingHistory) return;
-    // Undo the in-progress trick: return played cards to hands, cancel resolution, restore turn/leader.
-    cancelResolveTimer();
-    setIsResolving(false);
-    setAwaitContinue(false);
-    resetVoidPrompt();
-    resetSuitCountPrompt();
-    resetWinIntentPrompt();
-    setGame((g) => resetTrick(g, trump));
+    clearQuestions();
+    dispatch({ type: "resetTrick" });
   }
 
   function resumeFromHistory(index: number, step: number) {
     if (index < 0 || index >= trickHistory.length) return;
-    cancelResolveTimer();
-    const snapshot = buildHistorySnapshot(trickHistory, index, step, dealSeed, trump);
-    setGame((g) => ({
-      ...g,
-      hands: snapshot.hands,
-      tricksWon: snapshot.tricksWon,
-      leader: snapshot.leader,
-      turn: snapshot.turn,
-      trumpBroken: snapshot.trumpBroken,
-      trickNo: snapshot.trickNo,
-      trick: snapshot.trick,
-      handComplete: snapshot.handComplete,
-      trickHistory: snapshot.historySlice,
-      trickStartLeader: snapshot.trickStartLeader,
-      trickStartTurn: snapshot.trickStartTurn,
-    }));
-    setAwaitContinue(snapshot.awaitContinue);
-    setIsResolving(false);
-    resetVoidPrompt();
-    resetSuitCountPrompt();
-    resetWinIntentPrompt();
+    const next = replayDeal(session, index, step);
+    clearQuestions();
     setViewedTrickIndex(null);
-    setViewedTrickStep(0);
-    setHistoryPlaying(false);
+    dispatch({ type: "replace", session: restoreDeal(next) });
   }
-
-  // Basic AI: players play a random valid card when it's their turn.
-  useEffect(() => {
-    const effectiveAiEnabled = aiEnabled || debugAutoPlay;
-    const effectiveAiPlayMe = aiPlayMe || debugAutoPlay;
-    const effectiveDelay = debugAutoPlay ? 0 : aiDelayMs;
-    const effectiveAwaitContinue = debugAutoPlay ? false : awaitContinue;
-    const effectiveLeadPromptActive = debugAutoPlay ? false : voidTrackingEnabled && leadPromptActive;
-    const effectiveSuitCountPromptActive = debugAutoPlay ? false : suitCountPromptActive;
-
-    if (
-      !shouldRunAi({
-        context: {
-          biddingActive,
-          biddingComplete: !!biddingComplete,
-          isResolving,
-          handComplete,
-          awaitContinue: effectiveAwaitContinue,
-          isViewingHistory,
-          turn,
-          leadPromptActive: effectiveLeadPromptActive,
-          suitCountPromptActive: effectiveSuitCountPromptActive,
-          trickLength: trick.length,
-          leader,
-        },
-        settings: {
-          enabled: effectiveAiEnabled,
-          playMe: effectiveAiPlayMe,
-        },
-      })
-    ) {
-      return;
-    }
-
-    const legal = legalBySeat[turn];
-    if (!legal || legal.size === 0) return;
-
-    const decision =
-      activeAiMode === "bidding"
-        ? chooseCardToPlayForBid({
-            seat: turn,
-            hand: hands[turn],
-            legalIds: legal,
-            trick,
-            trickHistory,
-            leader,
-            trump,
-            tricksWon,
-            bid: bidState?.bids[turn] ?? null,
-            actualVoid,
-          })
-        : chooseCardToPlay(hands[turn], legal);
-    if (!decision) return;
-    const card = hands[turn].find((c) => c.id === decision.cardId);
-    if (!card) return;
-
-    const timer = window.setTimeout(() => {
-      tryPlay(turn, card, "ai");
-    }, effectiveDelay);
-
-    return () => clearTimeout(timer);
-  }, [
-    aiEnabled,
-    aiPlayMe,
-    aiDelayMs,
-    activeAiMode,
-    debugAutoPlay,
-    turn,
-    legalBySeat,
-    hands,
-    isResolving,
-    trick,
-    leader,
-    trump,
-    tricksWon,
-    bidState,
-    actualVoid,
-    awaitContinue,
-    voidTrackingEnabled,
-    leadPromptActive,
-    suitCountPromptActive,
-    isViewingHistory,
-    biddingActive,
-    biddingComplete,
-  ]);
-
-  // Bidding phase: auto-bid for non-user seats in order.
-  useEffect(() => {
-    if (!biddingActive || !bidState) return;
-    if (isBiddingComplete(bidState)) return;
-    const seat = currentBidder(bidState);
-    if (!seat) return;
-    if (seat === "Me" && !debugAutoPlay) return;
-
-    const delay = debugAutoPlay ? 0 : aiDelayMs;
-    const timer = window.setTimeout(() => {
-      const bid = estimateBid(hands[seat], trump);
-      submitBidForSeat(seat, bid);
-    }, delay);
-
-    return () => clearTimeout(timer);
-  }, [biddingActive, bidState, aiDelayMs, debugAutoPlay, hands, trump]);
-
-  // If paused after a completed trick, advance on any key.
-  useEffect(() => {
-    if (!canAdvanceTrick({ awaitContinue, handComplete, isViewingHistory })) return;
-    const advance = () => {
-      setGame((g) => advanceToNextTrick(g));
-      setAwaitContinue(false);
-    };
-    const onKeyDown = (e: KeyboardEvent) => {
-      if (e.key === "Enter" || e.key === " " || e.code === "Space") {
-        e.preventDefault();
-        advance();
-      }
-    };
-    window.addEventListener("keydown", onKeyDown);
-    return () => {
-      window.removeEventListener("keydown", onKeyDown);
-    };
-  }, [awaitContinue, handComplete, isViewingHistory]);
-
-  // Cleanup any pending timers on unmount.
-  useEffect(() => {
-    return () => cancelResolveTimer();
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, []);
 
   useEffect(() => {
     if (typeof window === "undefined") return;
@@ -1295,42 +495,25 @@ export default function App() {
     togglePeekPrompt(promptId);
   };
 
-  const canAdvance = canAdvanceTrick({ awaitContinue, handComplete, isViewingHistory });
-  const handleAdvanceTrick = () => {
-    setGame((g) => advanceToNextTrick(g));
-    setAwaitContinue(false);
-  };
-
-  useEffect(() => {
-    if (!debugAutoPlay) return;
-    if (handComplete) {
-      setDebugAutoPlay(false);
-      return;
-    }
-    if (canAdvance) {
-      handleAdvanceTrick();
-    }
-  }, [debugAutoPlay, handComplete, canAdvance]);
-
   const tableCard = (
     <TableCard
       seatLabels={seatLabels}
-      displayHands={historyViewContext.display.hands}
-      displayTricksWon={historyViewContext.display.tricksWon}
-      displayTurn={historyViewContext.display.turn}
-      displayHandComplete={historyViewContext.display.handComplete}
-      displayTrick={historyViewContext.display.trick}
+      displayHands={display.hands}
+      displayTricksWon={display.tricksWon}
+      displayTurn={display.turn}
+      displayHandComplete={display.handComplete}
+      displayTrick={display.trick}
       displayTrickWinner={displayTrickWinner}
-      displayTrickNo={historyViewContext.display.trickNo}
+      displayTrickNo={display.trickNo}
       trickNo={trickNo}
       bidDisplay={bidDisplay}
-      bidResultDisplay={historyViewContext.display.bidResult}
+      bidResultDisplay={isViewingHistory ? null : bidResultDisplay}
       shownHands={shownHands}
       toggleRevealSeat={toggleRevealSeat}
       modeOpenHandVerify={modeOpenHandVerify}
-      isViewingHistory={historyViewContext.isViewingHistory}
+      isViewingHistory={isViewingHistory}
       legalBySeat={legalBySeat}
-      onPlayCard={(s, c) => tryPlay(s, c, "human")}
+      onPlayCard={playCard}
       suitOrder={suitOrder}
       sortAscending={sortAscending}
       canPlay={canPlay}
@@ -1338,7 +521,9 @@ export default function App() {
       awaitContinue={awaitContinue}
       handComplete={handComplete}
       canAdvance={canAdvance}
-      onAdvanceTrick={handleAdvanceTrick}
+      onAdvanceTrick={() => dispatch({ type: "advance" })}
+      trump={trump}
+      trumpBroken={display.trumpBroken}
       onResetTrick={resetTrickOnly}
       promptOverlays={
         <PromptOverlays
@@ -1347,9 +532,9 @@ export default function App() {
           biddingComplete={!!biddingComplete}
           currentBidder={activeBidder}
           bidInput={bidInput}
-          setBidInput={setBidInput}
-          onSubmitBid={(bid) => submitBidForSeat("Me", bid)}
-          suitCountPromptEnabled={suitCountPromptEnabled}
+          setBidInput={setBidOverride}
+          onSubmitBid={(bid) => bidState && dispatch({ type: "bid", seat: "Me", bid, expected: bidState })}
+          suitCountPromptEnabled={suitCountPromptEnabled || debugPrompt === "suit"}
           suitCountPromptActive={suitCountPromptActive}
           suitCountPromptSuit={suitCountPromptSuit}
           suitCountAnswer={suitCountAnswer}
@@ -1357,13 +542,13 @@ export default function App() {
           suitCountMismatch={suitCountMismatch}
           setSuitCountMismatch={setSuitCountMismatch}
           onResumeSuitCount={resumeAfterSuitCountPrompt}
-          onSkipSuitCount={skipSuitCountPrompt}
+          onSkipSuitCount={dismissCount}
           trickHistory={trickHistory}
           suitStyleMode={suitStyleMode}
           supportsHover={supportsHover}
           peekPrompt={peekPrompt}
           onPeekToggle={handlePeekToggle}
-          voidTrackingEnabled={voidTrackingEnabled}
+          voidTrackingEnabled={voidTrackingEnabled || debugPrompt === "void"}
           leadPromptActive={leadPromptActive}
           leadPromptSuit={leadPromptSuit}
           leadPromptLeader={leadPromptLeader}
@@ -1382,70 +567,70 @@ export default function App() {
           intentDetails={intentDetails}
           onIntentDecision={handleWinIntentDecision}
           onConfirmIntentPlay={confirmIntentPlay}
-          onCancelIntentPrompt={cancelIntentPrompt}
+          onCancelIntentPrompt={clearQuestions}
         />
       }
     />
   );
-
   const settingsCard = (
     <SettingsCard
       modeOpenHandVerify={modeOpenHandVerify}
-      setModeOpenHandVerify={setModeOpenHandVerify}
+      setModeOpenHandVerify={update("modeOpenHandVerify")}
       voidTrackingEnabled={voidTrackingEnabled}
-      setVoidTrackingEnabled={setVoidTrackingEnabled}
+      setVoidTrackingEnabled={update("voidTrackingEnabled")}
       voidPromptOnlyWhenLeading={voidPromptOnlyWhenLeading}
-      setVoidPromptOnlyWhenLeading={setVoidPromptOnlyWhenLeading}
+      setVoidPromptOnlyWhenLeading={update("voidPromptOnlyWhenLeading")}
       voidTrackingSuits={voidTrackingSuits}
-      toggleVoidTrackingSuit={(s) => toggleSuitSelection(setVoidTrackingSuits, s)}
+      toggleVoidTrackingSuit={(s) => toggleSuitSelection("voidTrackingSuits", s)}
       voidPromptSkipLowImpact={voidPromptSkipLowImpact}
-      setVoidPromptSkipLowImpact={setVoidPromptSkipLowImpact}
+      setVoidPromptSkipLowImpact={update("voidPromptSkipLowImpact")}
       voidPromptScope={voidPromptScope}
-      setVoidPromptScope={setVoidPromptScope}
+      setVoidPromptScope={update("voidPromptScope")}
       suitCountPromptEnabled={suitCountPromptEnabled}
-      setSuitCountPromptEnabled={setSuitCountPromptEnabled}
+      setSuitCountPromptEnabled={update("suitCountPromptEnabled")}
       suitCountPromptSuits={suitCountPromptSuits}
-      toggleSuitCountPromptSuit={(s) => toggleSuitSelection(setSuitCountPromptSuits, s)}
+      toggleSuitCountPromptSuit={(s) => toggleSuitSelection("suitCountPromptSuits", s)}
       suitCountSkipSelfOffSuit={suitCountSkipSelfOffSuit}
-      setSuitCountSkipSelfOffSuit={setSuitCountSkipSelfOffSuit}
+      setSuitCountSkipSelfOffSuit={update("suitCountSkipSelfOffSuit")}
       winIntentPromptEnabled={winIntentPromptEnabled}
-      setWinIntentPromptEnabled={setWinIntentPromptEnabled}
+      setWinIntentPromptEnabled={(value) => { update("winIntentPromptEnabled")(value); if (!value && pendingIntentCard) clearQuestions(); }}
       winIntentMinRank={winIntentMinRank}
-      setWinIntentMinRank={setWinIntentMinRank}
+      setWinIntentMinRank={update("winIntentMinRank")}
       winIntentWarnHonorsOnly={winIntentWarnHonorsOnly}
-      setWinIntentWarnHonorsOnly={setWinIntentWarnHonorsOnly}
+      setWinIntentWarnHonorsOnly={update("winIntentWarnHonorsOnly")}
       winIntentWarnTrump={winIntentWarnTrump}
-      setWinIntentWarnTrump={setWinIntentWarnTrump}
+      setWinIntentWarnTrump={update("winIntentWarnTrump")}
       checkErrorsEnabled={checkErrorsEnabled}
-      setCheckErrorsEnabled={setCheckErrorsEnabled}
+      setCheckErrorsEnabled={update("checkErrorsEnabled")}
       aiEnabled={aiEnabled}
-      setAiEnabled={setAiEnabled}
+      setAiEnabled={update("aiEnabled")}
       aiMode={aiMode}
-      setAiMode={setAiMode}
+      setAiMode={(value) => configureOpening({ aiMode: value })}
       aiPlayMe={aiPlayMe}
-      setAiPlayMe={setAiPlayMe}
+      setAiPlayMe={update("aiPlayMe")}
       aiDelayInput={aiDelayInput}
       setAiDelayInput={setAiDelayInput}
-      setAiDelayMs={setAiDelayMs}
+      setAiDelayMs={update("aiDelayMs")}
       commitAiDelayInput={commitAiDelayInput}
       pauseBeforeNextTrick={pauseBeforeNextTrick}
-      setPauseBeforeNextTrick={setPauseBeforeNextTrick}
+      setPauseBeforeNextTrick={update("pauseBeforeNextTrick")}
       handInProgress={handInProgress}
-      firstSeat={firstSeatPreference}
-      setFirstSeat={setFirstSeatPreference}
-      firstSeatRandom={firstSeatRandom}
-      setFirstSeatRandom={setFirstSeatRandom}
+      firstSeat={firstSeat}
+      setFirstSeat={(value) => configureOpening({ firstSeat: value, firstSeatRandom: false })}
+      firstSeatRandom={!imported && settings.firstSeatRandom}
+      setFirstSeatRandom={(value) => configureOpening({ firstSeatRandom: value })}
       firstSeatLocked={firstSeatLocked}
-      trump={trump}
-      setTrump={setTrump}
+      trump={rulesLocked ? settings.trump : trump}
+      rulesLocked={rulesLocked}
+      setTrump={configureTrump}
       suitOrderMode={suitOrderMode}
-      setSuitOrderMode={setSuitOrderMode}
+      setSuitOrderMode={update("suitOrderMode")}
       suitStyleMode={suitStyleMode}
-      setSuitStyleMode={setSuitStyleMode}
+      setSuitStyleMode={update("suitStyleMode")}
       sortAscending={sortAscending}
-      setSortAscending={setSortAscending}
+      setSortAscending={update("sortAscending")}
       seatLabelMode={seatLabelMode}
-      setSeatLabelMode={setSeatLabelMode}
+      setSeatLabelMode={update("seatLabelMode")}
       seatLabels={seatLabels}
       suits={SUITS}
     />
@@ -1462,7 +647,7 @@ export default function App() {
       setHistoryPlaying={setHistoryPlaying}
       resumeFromHistory={resumeFromHistory}
       seatLabels={seatLabels}
-      isViewingHistory={historyViewContext.isViewingHistory}
+      isViewingHistory={isViewingHistory}
       trump={trump}
       suitStyleMode={suitStyleMode}
     />
@@ -1470,109 +655,50 @@ export default function App() {
 
   const helpCard = <HelpCard />;
   const settingsPanel = (
-    <SettingsPanel open={settingsOpen} onClose={() => setSettingsOpen(false)}>
+    <SettingsPanel open={settingsOpen} onClose={() => update("settingsOpen")(false)}>
       {settingsCard}
     </SettingsPanel>
   );
 
+  const openingHands = useMemo(() => dealNewHands(createRng(dealSeed)), [dealSeed]);
   const bidBreakdowns = useMemo(() => {
     return SEATS.reduce(
       (acc, seat) => {
-        acc[seat] = buildBidBreakdown(hands[seat], trump);
+        acc[seat] = buildBidBreakdown(openingHands[seat], trump);
         return acc;
       },
       {} as Record<Seat, ReturnType<typeof buildBidBreakdown>>
     );
-  }, [hands, trump]);
+  }, [openingHands, trump]);
 
   const snapshotTextPayload = () =>
-    buildSnapshotTextPayload({
+    buildSnapshotText({
+      aiMode,
+      history: display.trickHistory,
       seed: dealSeed,
-      trickNo: historyViewContext.display.trickNo,
-      leader: historyViewContext.display.leader,
-      turn: historyViewContext.display.turn,
+      trickNo: display.trickNo,
+      leader: display.leader,
+      turn: display.turn,
       trump,
-      trumpBroken: historyViewContext.display.trumpBroken,
+      trumpBroken: display.trumpBroken,
       bids: bidState?.bids ?? { Left: null, Across: null, Right: null, Me: null },
-      tricksWon: historyViewContext.display.tricksWon,
-      trick: historyViewContext.display.trick,
-      hands: historyViewContext.display.hands,
+      tricksWon: display.tricksWon,
+      trick: display.trick,
+      hands: display.hands,
       seatLabels,
       suitOrder,
       sortAscending,
     });
 
-  const applySnapshot = (snapshot: SnapshotData) => {
-    const allHandsEmpty = SEATS.every((seat) => snapshot.hands[seat].length === 0);
-    const bidOrder = buildBidOrder("Me");
-    const nextIndex = bidOrder.findIndex((seat) => snapshot.bids[seat] == null);
-    const nextBidState = {
-      order: bidOrder,
-      index: nextIndex === -1 ? bidOrder.length : nextIndex,
-      bids: snapshot.bids,
-      revealed: {
-        Left: snapshot.bids.Left != null,
-        Across: snapshot.bids.Across != null,
-        Right: snapshot.bids.Right != null,
-        Me: snapshot.bids.Me != null,
-      },
-    } satisfies BidState;
-
-    setViewedTrickIndex(null);
-    setViewedTrickStep(0);
-    setLeadPromptActive(false);
-    setSuitCountPromptActive(false);
-    setPendingIntentCard(null);
-    setIntentWarning(null);
-    setIntentDetails([]);
-    setPeekPrompt(null);
-    setAwaitContinue(false);
-    setBidState(nextBidState);
-    setDealSeed(snapshot.seed);
-    setTrump(snapshot.trump);
-    setGame({
-      hands: snapshot.hands,
-      tricksWon: snapshot.tricksWon,
-      leader: snapshot.leader,
-      turn: snapshot.turn,
-      trick: snapshot.trick,
-      trickHistory: [],
-      trickNo: snapshot.trickNo,
-      handComplete: allHandsEmpty || snapshot.trickNo > 13,
-      trumpBroken: snapshot.trumpBroken,
-      trickStartLeader: snapshot.leader,
-      trickStartTurn: snapshot.leader,
-    });
-  };
-
   const debugPanel = import.meta.env.DEV ? (
     <DebugPanel
       debugAutoPlay={debugAutoPlay}
       onToggleAutoPlay={() => {
-        setLeadPromptActive(false);
-        setSuitCountPromptActive(false);
-        setPendingIntentCard(null);
-        setIntentWarning(null);
-        setIntentDetails([]);
-        setPeekPrompt(null);
+        clearQuestions();
         setDebugAutoPlay((active) => !active);
       }}
-      onShowVoidPrompt={() => {
-        setLeadPromptSuit("S");
-        setLeadPromptLeader("Left");
-        setLeadSelections(createVoidSelections());
-        setLeadMismatch(createVoidSelections());
-        setLeadWarning(null);
-        setLeadPromptActive(true);
-        setPeekPrompt(null);
-      }}
-      onShowSuitCountPrompt={() => {
-        setSuitCountPromptSuit("H");
-        setSuitCountAnswer("0");
-        setSuitCountMismatch(false);
-        setSuitCountPromptActive(true);
-        setPeekPrompt(null);
-      }}
+      onShowVoidPrompt={() => { clearQuestions(); setDebugPrompt("void"); }}
+      onShowSuitCountPrompt={() => { clearQuestions(); setDebugPrompt("suit"); }}
       onShowWinIntent={() => {
         setPendingIntentCard({ suit: "D", rank: 11, id: "D11" });
         setIntentWarning(null);
@@ -1586,21 +712,17 @@ export default function App() {
         setPeekPrompt(null);
       }}
       onClearPrompts={() => {
-        setLeadPromptActive(false);
-        setSuitCountPromptActive(false);
-        setPendingIntentCard(null);
-        setIntentWarning(null);
-        setIntentDetails([]);
-        setPeekPrompt(null);
+        if (phase.type === "count") dismissCount();
+        else resetVoidPrompt();
       }}
       buildSnapshotText={snapshotTextPayload}
-      snapshotFileName={`trick-taking-trainer-${dealSeed}-trick-${trickNo}.txt`}
-      onApplySnapshot={applySnapshot}
+      snapshotFileName={`trick-taking-trainer-${dealSeed}-trick-${display.trickNo}.txt`}
+      onApplySnapshot={(deal) => replaceDeal(restoreDeal(deal), true)}
       seatLabels={seatLabels}
       mustBreak={trump.mustBreak}
       bidBreakdowns={bidBreakdowns}
       bidState={bidState}
-      hands={hands}
+      hands={openingHands}
       suitOrder={suitOrder}
       sortAscending={sortAscending}
       suitStyleMode={suitStyleMode}
@@ -1613,11 +735,11 @@ export default function App() {
       <div className="mx-auto max-w-6xl space-y-4 sm:space-y-6">
         <HeaderBar
           darkMode={darkMode}
-          onToggleDarkMode={() => setDarkMode((v) => !v)}
+          onToggleDarkMode={() => update("darkMode")(!darkMode)}
           settingsOpen={settingsOpen}
-          onToggleSettings={() => setSettingsOpen((value) => !value)}
-          onResetHand={resetHand}
-          onNewHand={newSeed}
+          onToggleSettings={() => update("settingsOpen")(!settingsOpen)}
+          onResetHand={() => replaceDeal(startDeal(dealSeed, firstSeat, aiMode, trump), imported)}
+          onNewHand={() => resetForDeal(Math.floor(Math.random() * 1_000_000_000))}
           seedInput={seedInput}
           seedHistory={seedHistory}
           onSeedInputChange={setSeedInput}
@@ -1641,67 +763,5 @@ export default function App() {
       {debugPanel}
       {settingsPanel}
     </div>
-  );
-}
-
-// Sanity tests (runtime assertions)
-if (import.meta.env.DEV) {
-  const _deck = buildDeck();
-  console.assert(_deck.length === 52, "Deck should have 52 cards");
-  console.assert(new Set(_deck.map((c) => c.id)).size === 52, "Deck ids should be unique");
-  console.assert(
-    SUITS.every((s) => _deck.filter((c) => c.suit === s).length === 13),
-    "Each suit should have 13 cards"
-  );
-
-  const _hands = dealNewHands(createRng(1));
-  console.assert(SEATS.every((s) => _hands[s].length === 13), "Each seat should be dealt 13 cards");
-
-  const _dealtIds = SEATS.reduce<string[]>((acc, s) => acc.concat(_hands[s].map((c) => c.id)), []);
-  console.assert(_dealtIds.length === 52, "Dealt hands should have 52 total cards");
-  console.assert(new Set(_dealtIds).size === 52, "Dealt hands should cover all 52 unique cards");
-
-  // Trick winner tests (generic)
-  const _tNoTrump: TrumpConfig = { enabled: false, suit: "S", mustBreak: true };
-  const _tTrumpS: TrumpConfig = { enabled: true, suit: "S", mustBreak: true };
-
-  const _trick1: PlayT[] = [
-    { seat: "Me", card: { suit: "H", rank: 10, id: "H10" } },
-    { seat: "Left", card: { suit: "H", rank: 12, id: "H12" } },
-    { seat: "Across", card: { suit: "H", rank: 3, id: "H3" } },
-    { seat: "Right", card: { suit: "H", rank: 14, id: "H14" } },
-  ];
-  console.assert(determineTrickWinner(_trick1, _tNoTrump) === "Right", "Highest of lead suit should win");
-
-  const _trick2: PlayT[] = [
-    { seat: "Me", card: { suit: "H", rank: 10, id: "H10" } },
-    { seat: "Left", card: { suit: "S", rank: 2, id: "S2" } },
-    { seat: "Across", card: { suit: "H", rank: 14, id: "H14" } },
-    { seat: "Right", card: { suit: "S", rank: 11, id: "S11" } },
-  ];
-  console.assert(determineTrickWinner(_trick2, _tTrumpS) === "Right", "Highest trump should win when trump played");
-
-  // Legality tests: must-follow
-  const _handFollow: CardT[] = [
-    { suit: "H", rank: 2, id: "H2" },
-    { suit: "S", rank: 14, id: "S14" },
-  ];
-  const _leadTrick: PlayT[] = [{ seat: "Me", card: { suit: "H", rank: 10, id: "H10" } }];
-  const _base = initGameState(1);
-  const _state: GameState = {
-    ..._base,
-    hands: { ..._base.hands, Me: _handFollow },
-    leader: "Left",
-    turn: "Me",
-    trick: _leadTrick,
-  };
-  console.assert(
-    isPlayLegal({
-      state: _state,
-      seat: "Me",
-      card: { suit: "S", rank: 14, id: "S14" },
-      trump: _tNoTrump,
-    }) === false,
-    "Must-follow should reject off-suit when holding lead suit"
   );
 }
